@@ -1,6 +1,6 @@
 # kuiper
 
-Fast, unprivileged `nixpkgs-unstable` package manager for Mercury (`x86_64-linux`), in Rust (also invoked via the `kpx` CLI shortcut). Live work tracking lives on the **[Project Solstice](https://github.com/orgs/projectsolstice/projects/1)** GitHub Project and repository Issues (architecture and non-goals in [ROADMAP.md](ROADMAP.md)).
+Fast, unprivileged `nixpkgs-unstable` package manager for Mercury (`x86_64-linux`), in Rust (also invoked via the `kpx` CLI shortcut). Live work tracking lives on the **[Project Solstice](https://github.com/orgs/projectsolstice/projects/1)** GitHub Project and repository Issues (architecture and non-goals in [ARCHITECTURE.md](ARCHITECTURE.md)).
 
 ## Stack boundaries
 

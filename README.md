@@ -50,7 +50,7 @@ All commands can also be invoked with `kpx` (e.g., `kpx add ripgrep`).
    - `bin/` exposes binaries through `kuiper-shim` (preserving host `TERMINFO_DIRS` for Ghostty, never hijacking `/usr/bin`).
    - `include/` and `lib/pkgconfig/` expose headers and rewritten `.pc` files with `-Wl,-rpath` so `pkg-config` and `cargo build` just work without touching `LD_LIBRARY_PATH` or shadowing Mercury's host glibc/Mesa/Vulkan drivers.
 
-See [ROADMAP.md](ROADMAP.md) for architecture details and milestones.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for architecture details and non-goals.
 
 ## Building
 
