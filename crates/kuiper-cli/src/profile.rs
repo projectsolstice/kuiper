@@ -15,7 +15,14 @@ pub fn build(
     packages: &BTreeMap<String, Installed>,
     ui: &mut Ui,
 ) -> Result<()> {
-    for dir in ["bin", "shims", "include", "lib/pkgconfig", "share"] {
+    for dir in [
+        "bin",
+        "shims",
+        "include",
+        "lib/pkgconfig",
+        "share",
+        "share/applications",
+    ] {
         fs::create_dir_all(generation.join(dir))?;
     }
     for (attr, package) in packages {
@@ -61,6 +68,10 @@ pub fn build(
                     }
                 }
             }
+            expose_desktop_entries(
+                &output.join("share/applications"),
+                &generation.join("share/applications"),
+            )?;
             merge(&output.join("share"), &generation.join("share"))?;
         }
     }
@@ -120,6 +131,21 @@ fn entries(dir: &Path) -> Result<Vec<fs::DirEntry>> {
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", dir.display())),
     }
+}
+
+fn expose_desktop_entries(source: &Path, dest: &Path) -> Result<()> {
+    for entry in entries(source)? {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "desktop")
+            && fs::metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            let target = dest.join(entry.file_name());
+            if target.symlink_metadata().is_err() {
+                symlink(path, target)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn merge(source: &Path, dest: &Path) -> Result<()> {
@@ -326,5 +352,69 @@ mod tests {
         assert!(blocked_lib("libGL.so.1"));
         assert!(!blocked_lib("libxkbcommon.so.0"));
         assert!(!blocked_lib("libSDL3.so.0"));
+    }
+
+    #[test]
+    fn exposes_desktop_entries_from_multiple_packages_and_symlinked_dirs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let pkg_a = store.join("00000000000000000000000000000000-app-a-1");
+        let pkg_b = store.join("11111111111111111111111111111111-app-b-1");
+        let real_b_apps = tmp.path().join("real-b-apps");
+        fs::create_dir_all(pkg_a.join("share/applications"))?;
+        fs::create_dir_all(pkg_b.join("share"))?;
+        fs::create_dir_all(&real_b_apps)?;
+        fs::write(
+            pkg_a.join("share/applications/a.desktop"),
+            "[Desktop Entry]\nName=A\n",
+        )?;
+        fs::write(real_b_apps.join("b.desktop"), "[Desktop Entry]\nName=B\n")?;
+        symlink(&real_b_apps, pkg_b.join("share/applications"))?;
+
+        let generation = tmp.path().join("gen");
+        let packages = BTreeMap::from([
+            (
+                "app-a".into(),
+                Installed {
+                    package: kuiper_store::catalog::Package {
+                        version: "1".into(),
+                        description: String::new(),
+                        main_program: None,
+                        bin: vec![],
+                        paths: vec!["/nix/store/00000000000000000000000000000000-app-a-1".into()],
+                        dev: None,
+                    },
+                    force: false,
+                },
+            ),
+            (
+                "app-b".into(),
+                Installed {
+                    package: kuiper_store::catalog::Package {
+                        version: "1".into(),
+                        description: String::new(),
+                        main_program: None,
+                        bin: vec![],
+                        paths: vec!["/nix/store/11111111111111111111111111111111-app-b-1".into()],
+                        dev: None,
+                    },
+                    force: false,
+                },
+            ),
+        ]);
+        let mut ui = Ui::plain(
+            crate::ui::SharedBuf::default(),
+            crate::ui::SharedBuf::default(),
+        );
+        build(&generation, &store, &packages, &mut ui)?;
+        assert_eq!(
+            fs::read_to_string(generation.join("share/applications/a.desktop"))?,
+            "[Desktop Entry]\nName=A\n"
+        );
+        assert_eq!(
+            fs::read_to_string(generation.join("share/applications/b.desktop"))?,
+            "[Desktop Entry]\nName=B\n"
+        );
+        Ok(())
     }
 }

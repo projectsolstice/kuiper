@@ -13,14 +13,14 @@
    - `nixpkgs-unstable` owns all versions and security patches.
 
 2. **Pure-Rust `cache.nixos.org` client (`crates/kuiper-store`)**
-   - Walks `.narinfo` closures in parallel, verifies Ed25519 signatures against `cache.nixos.org-1`, verifies `FileHash` and `NarHash`, and unpacks NARs atomically into `/nix/store` (or configurable `--store` / `$KUIPER_STORE` for tests).
+   - Walks `.narinfo` closures in parallel, verifies Ed25519 signatures against `cache.nixos.org-1`, verifies `FileHash` and `NarHash`, and unpacks NARs atomically into `/nix/store` (or configurable `--store` / `$KUIPER_STORE` for tests) under a `.kuiper-lock` file lock so concurrent runs and shared-store containers cannot collide.
    - No Nix binary, no Nix daemon, no Nix language evaluation at install time.
 
 3. **Atomic user profile (`crates/kuiper-cli` + `crates/kuiper-shim`)**
-   - State lives under `$XDG_DATA_HOME/kuiper` (default `~/.local/share/kuiper`):
-     - `manifest.toml` — list of installed package attributes
+   - Declarative manifest lives at `$XDG_CONFIG_HOME/kuiper/packages.toml` (default `~/.config/kuiper/packages.toml`, override with `KUIPER_CONFIG_DIR`) — single source of truth for both `kpx add/rm` and `kpx sync`.
+   - Derived state lives under `$XDG_DATA_HOME/kuiper` (default `~/.local/share/kuiper`):
      - `catalog.json.zst` — cached catalog + metadata
-     - `generations/<N>/` — immutable profile tree (`bin/`, `shims/`, `include/`, `lib/pkgconfig/`, `share/`, `lock.toml`)
+     - `generations/<N>/` — immutable profile tree (`bin/`, `shims/`, `include/`, `lib/pkgconfig/`, `share/applications/`, `lock.toml`, optional `pin.toml`)
      - `current` — atomic symlink to `generations/<N>`
    - **Binaries (`bin/`)**: hard-linked `kuiper-shim` entries pointing to `shims/<name>` (keeps `TERMINFO_DIRS` working for Ghostty, never leaks `LD_LIBRARY_PATH`). Host binaries in `/usr/bin` win by default (`PATH="$PATH:$KUIPER_CURRENT/bin"`).
    - **Dev libraries (`include/`, `lib/pkgconfig/`)**: when a package has a `dev` output, `kuiper` fetches it automatically, symlinks `include/` and `share/`, and writes rewritten `.pc` files into `lib/pkgconfig/` that append `-Wl,-rpath,<store-lib-dir>` to `Libs:` so `pkg-config` + `cargo build` / `cc` link and run natively without setting `LD_LIBRARY_PATH`.

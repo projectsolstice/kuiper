@@ -1,14 +1,19 @@
 use crate::{profile, ui::Ui};
 use anyhow::{Context, Result, bail};
+use kuiper_store::StoreLock;
 use kuiper_store::catalog::Package;
 use kuiper_store::fetch::{self, Fetcher};
 use kuiper_store::gc;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+
+pub const MANIFEST_FILE: &str = "packages.toml";
+pub const PIN_FILE: &str = "pin.toml";
+const EPHEMERAL_ROOTS: &str = ".kuiper-ephemeral";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Installed {
@@ -23,9 +28,209 @@ pub struct Lock {
     store: PathBuf,
 }
 
-#[derive(Serialize)]
-struct Manifest<'a> {
-    packages: Vec<&'a String>,
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Pin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct EphemeralClosure {
+    closure: BTreeSet<String>,
+}
+
+/// Live GC root for an ephemeral `kuiper run` or `kuiper shell` invocation.
+/// Holds an exclusive flock on a file under `<store>/.kuiper-ephemeral/` so
+/// concurrent `kuiper gc` skips its closure and cleans up any stale roots left
+/// by crashed processes.
+pub struct EphemeralRoot {
+    path: PathBuf,
+    _file: File,
+}
+
+impl EphemeralRoot {
+    pub fn register(
+        store: &Path,
+        closure: &BTreeSet<String>,
+        _store_lock: &StoreLock,
+    ) -> Result<Self> {
+        let dir = store.join(EPHEMERAL_ROOTS);
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let body = toml::to_string(&EphemeralClosure {
+            closure: closure.clone(),
+        })?;
+        let tmp = tempfile::Builder::new()
+            .prefix("root-")
+            .suffix(".toml")
+            .tempfile_in(&dir)
+            .with_context(|| format!("creating ephemeral GC root in {}", dir.display()))?;
+        let (mut file, path) = tmp
+            .keep()
+            .map_err(|e| e.error)
+            .with_context(|| format!("persisting ephemeral GC root in {}", dir.display()))?;
+        file.lock()
+            .with_context(|| format!("locking {}", path.display()))?;
+        file.write_all(body.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))?;
+        file.flush()?;
+        Ok(Self { path, _file: file })
+    }
+}
+
+impl Drop for EphemeralRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn config_dir() -> Result<PathBuf> {
+    for (var, suffix) in [
+        ("KUIPER_CONFIG_DIR", ""),
+        ("XDG_CONFIG_HOME", "kuiper"),
+        ("HOME", ".config/kuiper"),
+    ] {
+        if let Some(root) = std::env::var_os(var).filter(|s| !s.is_empty()) {
+            let root = PathBuf::from(root);
+            return Ok(if suffix.is_empty() {
+                root
+            } else {
+                root.join(suffix)
+            });
+        }
+    }
+    bail!("Set KUIPER_CONFIG_DIR, XDG_CONFIG_HOME, or HOME");
+}
+
+pub fn manifest_path(config: &Path) -> PathBuf {
+    config.join(MANIFEST_FILE)
+}
+
+pub fn read_manifest(path: &Path) -> Result<Manifest> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let raw: Manifest =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let mut packages = BTreeSet::new();
+    for entry in raw.packages {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            bail!("{} contains an empty package entry", path.display());
+        }
+        packages.insert(trimmed.to_owned());
+    }
+    let mut force = BTreeSet::new();
+    for entry in raw.force {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            bail!("{} contains an empty force entry", path.display());
+        }
+        force.insert(trimmed.to_owned());
+    }
+    Ok(Manifest {
+        packages: packages.into_iter().collect(),
+        force: force.into_iter().collect(),
+    })
+}
+
+pub fn write_manifest(path: &Path, packages: &BTreeMap<String, Installed>) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let manifest = Manifest {
+        packages: packages.keys().cloned().collect(),
+        force: packages
+            .iter()
+            .filter(|(_, installed)| installed.force)
+            .map(|(attr, _)| attr.clone())
+            .collect(),
+    };
+    let body = toml::to_string(&manifest)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("staging {}", path.display()))?;
+    file.as_file_mut().write_all(body.as_bytes())?;
+    file.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+pub fn snapshot_manifest(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+pub fn restore_manifest(path: &Path, previous: Option<&[u8]>) -> Result<()> {
+    match previous {
+        Some(bytes) => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(parent)
+                .with_context(|| format!("staging {}", path.display()))?;
+            file.as_file_mut().write_all(bytes)?;
+            file.persist(path)
+                .map_err(|e| e.error)
+                .with_context(|| format!("restoring {}", path.display()))?;
+        }
+        None => match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        },
+    }
+    Ok(())
+}
+
+pub fn read_pin(data: &Path, n: u64) -> Result<Option<Pin>> {
+    let path = data.join(format!("generations/{n}/{PIN_FILE}"));
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let pin: Pin = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(pin))
+}
+
+pub fn pin(data: &Path, n: u64, note: Option<String>) -> Result<()> {
+    read_lock(data, n)?;
+    let gen_dir = data.join(format!("generations/{n}"));
+    let note = note.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    });
+    let body = toml::to_string(&Pin { note })?;
+    let path = gen_dir.join(PIN_FILE);
+    let mut file = tempfile::NamedTempFile::new_in(&gen_dir)
+        .with_context(|| format!("staging {}", path.display()))?;
+    std::io::Write::write_all(file.as_file_mut(), body.as_bytes())?;
+    file.persist(&path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+pub fn unpin(data: &Path, n: u64) -> Result<bool> {
+    read_lock(data, n)?;
+    let path = data.join(format!("generations/{n}/{PIN_FILE}"));
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
 }
 
 pub fn data_dir() -> Result<PathBuf> {
@@ -113,15 +318,18 @@ pub fn switch(data: &Path, n: u64) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn publish(
     data: &Path,
     store: &Path,
     packages: BTreeMap<String, Installed>,
+    manifest: Option<&Path>,
+    pin_spec: Option<Option<String>>,
     fetcher: &impl Fetcher,
     key: &ed25519_dalek::VerifyingKey,
     ui: &mut Ui,
 ) -> Result<u64> {
-    let _guard = directory_lock(store, true)?;
+    let store_lock = StoreLock::acquire(store)?;
     let store = store.canonicalize()?;
     ensure_store(data, &store)?;
     register_profile(data, &store)?;
@@ -132,7 +340,7 @@ pub fn publish(
     let n = last.checked_add(1).context("generation number overflow")?;
     let roots = packages.values().flat_map(|p| p.package.outputs().cloned());
     ui.err.fetched("Fetching the package closure", "");
-    let closure = fetch::install(fetcher, key, &store, roots)?;
+    let closure = fetch::install_locked(fetcher, key, &store, roots, &store_lock)?;
     let lock = Lock {
         packages,
         closure,
@@ -144,26 +352,33 @@ pub fn publish(
     ui.err
         .status(format_args!("{service} Building generation {n}"));
     profile::build(dest, &lock.store, &lock.packages, ui)?;
-    let manifest = Manifest {
-        packages: lock.packages.keys().collect(),
-    };
-    fs::write(dest.join("manifest.toml"), toml::to_string(&manifest)?)?;
     fs::write(dest.join("lock.toml"), toml::to_string(&lock)?)?;
-
-    // Resolve both state files through the same atomic current link.
-    let expected = Path::new("current/manifest.toml");
-    let manifest = data.join("manifest.toml");
-    match fs::read_link(&manifest) {
-        Ok(target) if target == expected => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => symlink(expected, manifest)?,
-        Ok(_) => bail!("{} has an unexpected target", manifest.display()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", manifest.display())),
+    if let Some(note) = pin_spec {
+        let note = note.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        fs::write(dest.join(PIN_FILE), toml::to_string(&Pin { note })?)?;
     }
 
     let generation = data.join(format!("generations/{n}"));
     fs::rename(dest, &generation)?;
+    let previous_manifest = match manifest {
+        Some(path) => {
+            let previous = snapshot_manifest(path)?;
+            if let Err(err) = write_manifest(path, &lock.packages) {
+                let _ = fs::remove_dir_all(&generation);
+                return Err(err);
+            }
+            Some((path, previous))
+        }
+        None => None,
+    };
     if let Err(err) = switch(data, n) {
-        fs::remove_dir_all(generation)?;
+        if let Some((path, previous)) = previous_manifest {
+            let _ = restore_manifest(path, previous.as_deref());
+        }
+        let _ = fs::remove_dir_all(generation);
         return Err(err);
     }
     Ok(n)
@@ -205,7 +420,7 @@ fn register_profile(data: &Path, store: &Path) -> Result<()> {
 }
 
 pub fn collect(data: &Path, store: &Path, keep: usize, dry_run: bool, ui: &mut Ui) -> Result<()> {
-    let _guard = directory_lock(store, false)?;
+    let _guard = StoreLock::acquire_existing(store)?;
     if _guard.is_none() {
         if let Some(n) = current(data)? {
             let lock = read_lock(data, n)?;
@@ -225,11 +440,17 @@ pub fn collect(data: &Path, store: &Path, keep: usize, dry_run: bool, ui: &mut U
     ensure_store(&data, &store)?;
     let current = current(&data)?;
     let generations = generations(&data)?;
+    let mut pinned = BTreeSet::new();
+    for &n in &generations {
+        if read_pin(&data, n)?.is_some() {
+            pinned.insert(n);
+        }
+    }
     let (kept, dead): (Vec<_>, Vec<_>) = generations
         .iter()
         .rev()
         .enumerate()
-        .partition(|(i, n)| *i < keep || Some(**n) == current);
+        .partition(|(i, n)| *i < keep || Some(**n) == current || pinned.contains(*n));
     let mut closures = Vec::new();
     for (_, n) in kept {
         closures.push(read_lock(&data, *n)?.closure);
@@ -248,6 +469,41 @@ pub fn collect(data: &Path, store: &Path, keep: usize, dry_run: bool, ui: &mut U
                         if lock.store == store {
                             closures.push(lock.closure);
                         }
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    match fs::read_dir(store.join(EPHEMERAL_ROOTS)) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let file = match OpenOptions::new().read(true).write(true).open(&path) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+                };
+                match file.try_lock() {
+                    Err(TryLockError::WouldBlock) => {
+                        let text = fs::read_to_string(&path)
+                            .with_context(|| format!("reading {}", path.display()))?;
+                        let root: EphemeralClosure = toml::from_str(&text)
+                            .with_context(|| format!("parsing {}", path.display()))?;
+                        closures.push(root.closure);
+                    }
+                    Ok(()) => {
+                        if !dry_run {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                    Err(TryLockError::Error(e)) => {
+                        return Err(e).with_context(|| format!("checking {}", path.display()));
                     }
                 }
             }
