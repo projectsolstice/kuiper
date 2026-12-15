@@ -7,6 +7,7 @@ fn kuiper(data: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kuiper"));
     command
         .env("KUIPER_DATA_DIR", data)
+        .env("KUIPER_CONFIG_DIR", data.join("config"))
         .env("KUIPER_CATALOG_URL", "offline://no-network")
         .env("NO_COLOR", "1");
     command
@@ -78,5 +79,31 @@ fn cached_catalog_is_available_from_the_binary() -> Result<(), Box<dyn std::erro
     let output = kuiper(data).args(["help", "preinstall"]).output()?;
     assert!(output.status.success());
     assert!(String::from_utf8(output.stdout)?.contains("kuiper preinstall"));
+
+    // Sync dry-run reads ~/.config/kuiper/packages.toml without mutating state.
+    let config = data.join("config");
+    std::fs::create_dir_all(&config)?;
+    std::fs::write(config.join("packages.toml"), "packages = [\"ripgrep\"]\n")?;
+    let output = kuiper(data)
+        .args(["sync", "--dry-run", "--store"])
+        .arg(data.join("test-store"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("Would apply") && stdout.contains("ripgrep"));
+    assert!(!data.join("test-store").exists());
+
+    for sub in ["sync", "diff", "pin", "unpin", "run", "shell"] {
+        let output = kuiper(data).args(["help", sub]).output()?;
+        assert!(output.status.success(), "help {sub} failed");
+        assert!(
+            String::from_utf8(output.stdout)?.contains(&format!("kuiper {sub}")),
+            "help {sub} missing heading"
+        );
+    }
     Ok(())
 }

@@ -125,13 +125,31 @@ impl Cache {
     }
 }
 
+fn exec(
+    command: Command,
+    data: &Path,
+    config: &Path,
+    store: &Path,
+    fetcher: &impl Fetcher,
+    key: &ed25519_dalek::VerifyingKey,
+    ui: &mut Ui,
+) -> Result<()> {
+    assert_eq!(
+        run(command, data, config, store, fetcher, key, ui)?,
+        ExitCode::SUCCESS
+    );
+    Ok(())
+}
+
 #[test]
 fn install_remove_rollback_and_collect() -> Result<()> {
     use Node::{Directory as Dir, File as Text};
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");
     let data = tmp.path().join("state");
+    let config = tmp.path().join("config");
     let other = tmp.path().join("other");
+    let other_config = tmp.path().join("other-config");
     fs::create_dir(&store)?;
     fs::create_dir(&data)?;
     fs::create_dir(&other)?;
@@ -202,22 +220,35 @@ fn install_remove_rollback_and_collect() -> Result<()> {
         package: vec!["fixture".into(), "gpu".into()],
         dry_run,
         force,
+        pin: false,
+        note: None,
     };
-    run(
+    exec(
         add(true, false),
         &data,
+        &config,
         &store,
         &Cache::default(),
         &verified,
         &mut ui,
     )?;
     assert!(!data.join("generations").exists());
-    run(add(false, false), &data, &store, &cache, &verified, &mut ui)?;
+    assert!(!config.join("packages.toml").exists());
+    exec(
+        add(false, false),
+        &data,
+        &config,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
     assert_eq!(state::current(&data)?, Some(1));
     for path in [OUT, DEV, DEP, MESA] {
         assert!(store.join(store_name(path)?).is_dir());
     }
     let current = data.join("current");
+    assert!(current.join("share/applications").is_dir());
     assert!(!current.join("bin/sh").exists());
     assert!(err.text().contains("/usr/bin already provides"));
     assert_eq!(fs::read(current.join("include/x.h"))?, b"/* fixture */");
@@ -232,18 +263,22 @@ fn install_remove_rollback_and_collect() -> Result<()> {
             store_name(OUT)?
         ))
     );
-    let manifest = fs::read_to_string(data.join("manifest.toml"))?;
+    assert!(!data.join("manifest.toml").exists());
+    let manifest = fs::read_to_string(config.join("packages.toml"))?;
     assert!(manifest.contains("kuipertest"));
 
     // A second profile sharing the store protects its closure from the first's GC.
     let offline = Cache::default();
-    run(
+    exec(
         Command::Add {
             package: vec!["fixture".into()],
             dry_run: false,
             force: false,
+            pin: false,
+            note: None,
         },
         &other,
+        &other_config,
         &store,
         &offline,
         &verified,
@@ -252,57 +287,113 @@ fn install_remove_rollback_and_collect() -> Result<()> {
     let remove = |dry_run| Command::Remove {
         package: vec!["fixture".into(), "gpu".into()],
         dry_run,
+        pin: false,
+        note: None,
     };
-    run(remove(true), &data, &store, &offline, &verified, &mut ui)?;
-    assert_eq!(state::current(&data)?, Some(1));
-    run(remove(false), &data, &store, &offline, &verified, &mut ui)?;
-    assert_eq!(state::current(&data)?, Some(2));
-    assert!(!fs::read_to_string(data.join("manifest.toml"))?.contains("kuipertest"));
-    assert!(!current.join("include/x.h").exists());
-    let gc = |dry_run| Command::Gc { keep: 1, dry_run };
-    run(gc(true), &data, &store, &offline, &verified, &mut ui)?;
-    assert!(data.join("generations/1").is_dir());
-    assert!(store.join(store_name(MESA)?).is_dir());
-    run(
-        Command::Rollback { generation: None },
+    exec(
+        remove(true),
         &data,
+        &config,
         &store,
         &offline,
         &verified,
         &mut ui,
     )?;
     assert_eq!(state::current(&data)?, Some(1));
-    run(gc(false), &data, &store, &offline, &verified, &mut ui)?;
+    exec(
+        remove(false),
+        &data,
+        &config,
+        &store,
+        &offline,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(2));
+    assert!(!fs::read_to_string(config.join("packages.toml"))?.contains("kuipertest"));
+    assert!(!current.join("include/x.h").exists());
+    let gc = |dry_run| Command::Gc { keep: 1, dry_run };
+    exec(
+        gc(true),
+        &data,
+        &config,
+        &store,
+        &offline,
+        &verified,
+        &mut ui,
+    )?;
+    assert!(data.join("generations/1").is_dir());
+    assert!(store.join(store_name(MESA)?).is_dir());
+    exec(
+        Command::Rollback { generation: None },
+        &data,
+        &config,
+        &store,
+        &offline,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(1));
+    assert!(fs::read_to_string(config.join("packages.toml"))?.contains("kuipertest"));
+    exec(
+        gc(false),
+        &data,
+        &config,
+        &store,
+        &offline,
+        &verified,
+        &mut ui,
+    )?;
     assert!(data.join("generations/1").is_dir());
     assert!(current.join("include/x.h").exists());
-    run(
+    exec(
         Command::Rollback {
             generation: Some(2),
         },
         &data,
+        &config,
         &store,
         &offline,
         &verified,
         &mut ui,
     )?;
-    run(gc(false), &data, &store, &offline, &verified, &mut ui)?;
+    exec(
+        gc(false),
+        &data,
+        &config,
+        &store,
+        &offline,
+        &verified,
+        &mut ui,
+    )?;
     assert!(!data.join("generations/1").exists());
     assert!(!store.join(store_name(MESA)?).exists());
     for path in [OUT, DEV, DEP, FOREIGN] {
         assert!(store.join(store_name(path)?).is_dir());
     }
-    run(
+    exec(
         Command::Remove {
             package: vec!["fixture".into()],
             dry_run: false,
+            pin: false,
+            note: None,
         },
         &other,
+        &other_config,
         &store,
         &offline,
         &verified,
         &mut ui,
     )?;
-    run(gc(false), &other, &store, &offline, &verified, &mut ui)?;
+    exec(
+        gc(false),
+        &other,
+        &other_config,
+        &store,
+        &offline,
+        &verified,
+        &mut ui,
+    )?;
     for path in [OUT, DEV, DEP] {
         assert!(!store.join(store_name(path)?).exists());
     }
@@ -358,6 +449,7 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");
     let data = tmp.path().join("state");
+    let config = tmp.path().join("config");
     let lists = tmp.path().join("preinstall.d");
     fs::create_dir(&store)?;
     fs::create_dir(&data)?;
@@ -400,9 +492,10 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
     };
 
     // Dry run does not mutate generations or preinstall.toml.
-    run(
+    exec(
         pre(true, false),
         &data,
+        &config,
         &store,
         &Cache::default(),
         &verified,
@@ -415,6 +508,7 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
     let broken = run(
         pre(false, false),
         &data,
+        &config,
         &store,
         &Cache::default(),
         &verified,
@@ -425,15 +519,24 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
     assert!(!data.join(preinstall::STATE_FILE).exists());
 
     // Real preinstall creates generation 1 and records both packages.
-    run(pre(false, false), &data, &store, &cache, &verified, &mut ui)?;
+    exec(
+        pre(false, false),
+        &data,
+        &config,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
     assert_eq!(state::current(&data)?, Some(1));
     let applied = preinstall::read_applied(&data)?;
     assert_eq!(applied, BTreeSet::from(["alpha".into(), "beta".into()]));
 
     // Second run is a zero-network no-op.
-    run(
+    exec(
         pre(false, false),
         &data,
+        &config,
         &store,
         &Cache::default(),
         &verified,
@@ -442,21 +545,25 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
     assert_eq!(state::current(&data)?, Some(1));
 
     // User removes alpha; subsequent preinstall leaves it removed.
-    run(
+    exec(
         Command::Remove {
             package: vec!["alpha".into()],
             dry_run: false,
+            pin: false,
+            note: None,
         },
         &data,
+        &config,
         &store,
         &Cache::default(),
         &verified,
         &mut ui,
     )?;
     assert_eq!(state::current(&data)?, Some(2));
-    run(
+    exec(
         pre(false, false),
         &data,
+        &config,
         &store,
         &Cache::default(),
         &verified,
@@ -467,7 +574,15 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
 
     // Adding gamma to the list installs only gamma, keeping alpha removed.
     fs::write(&list_file, "packages = [\"alpha\", \"beta\", \"gamma\"]\n")?;
-    run(pre(false, false), &data, &store, &cache, &verified, &mut ui)?;
+    exec(
+        pre(false, false),
+        &data,
+        &config,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
     assert_eq!(state::current(&data)?, Some(3));
     let lock = state::read_lock(&data, 3)?;
     assert!(!lock.packages.contains_key("alpha"));
@@ -475,8 +590,579 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
     assert!(lock.packages.contains_key("gamma"));
 
     // --reapply restores the user-removed package.
-    run(pre(false, true), &data, &store, &cache, &verified, &mut ui)?;
+    exec(
+        pre(false, true),
+        &data,
+        &config,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
     assert_eq!(state::current(&data)?, Some(4));
     assert!(state::read_lock(&data, 4)?.packages.contains_key("alpha"));
+    Ok(())
+}
+
+#[test]
+fn sync_diff_pin_and_ephemeral_run() -> Result<()> {
+    use Node::{Directory as Dir, File as Text};
+    const PKG_A: &str = "/nix/store/55555555555555555555555555555555-alpha-1";
+    const PKG_A2: &str = "/nix/store/88888888888888888888888888888888-alpha-2";
+    const PKG_B: &str = "/nix/store/66666666666666666666666666666666-beta-1";
+    const PKG_C: &str = "/nix/store/77777777777777777777777777777777-gamma-1";
+
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let data = tmp.path().join("state");
+    let config = tmp.path().join("config");
+    fs::create_dir(&store)?;
+    fs::create_dir(&data)?;
+    fs::create_dir(&config)?;
+
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let verified = key.verifying_key();
+    let mut cache = Cache::default();
+    cache.insert(
+        &key,
+        PKG_A,
+        &[],
+        Dir(&[
+            ("include", Dir(&[("alpha.h", Text("/* alpha 1 */"))])),
+            (
+                "share",
+                Dir(&[(
+                    "applications",
+                    Dir(&[("alpha.desktop", Text("[Desktop Entry]\nName=Alpha\n"))]),
+                )]),
+            ),
+        ]),
+    )?;
+    cache.insert(
+        &key,
+        PKG_A2,
+        &[],
+        Dir(&[("include", Dir(&[("alpha.h", Text("/* alpha 2 */"))]))]),
+    )?;
+    cache.insert(
+        &key,
+        PKG_B,
+        &[],
+        Dir(&[("include", Dir(&[("beta.h", Text("/* beta */"))]))]),
+    )?;
+    cache.insert(
+        &key,
+        PKG_C,
+        &[],
+        Dir(&[("include", Dir(&[("gamma.h", Text("/* gamma */"))]))]),
+    )?;
+
+    let pkg = |path: &str, ver: &str| Package {
+        version: ver.into(),
+        description: "Fixture".into(),
+        main_program: None,
+        bin: vec![],
+        paths: vec![path.into()],
+        dev: None,
+    };
+    let catalog = Catalog(BTreeMap::from([
+        ("alpha".into(), pkg(PKG_A, "1.0")),
+        ("beta".into(), pkg(PKG_B, "1.0")),
+        ("gamma".into(), pkg(PKG_C, "1.0")),
+    ]));
+    catalog.save(&data.join("catalog.json.zst"))?;
+
+    // 1. Write packages.toml and sync -> generation 1 (pinned with note).
+    fs::write(
+        config.join("packages.toml"),
+        "packages = [\"alpha\", \"beta\"]\n",
+    )?;
+    let out = ui::SharedBuf::default();
+    let err = ui::SharedBuf::default();
+    let mut ui = Ui::plain(out.clone(), err);
+    exec(
+        Command::Sync {
+            file: None,
+            dry_run: false,
+            refresh: false,
+            pin: true,
+            note: Some("baseline".into()),
+        },
+        &data,
+        &config,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(1));
+    assert_eq!(
+        state::read_pin(&data, 1)?,
+        Some(state::Pin {
+            note: Some("baseline".into())
+        })
+    );
+    assert_eq!(
+        fs::read_to_string(data.join("current/share/applications/alpha.desktop"))?,
+        "[Desktop Entry]\nName=Alpha\n"
+    );
+
+    // 2. Edit packages.toml to remove beta and add gamma, then sync -> generation 2.
+    fs::write(
+        config.join("packages.toml"),
+        "packages = [\"alpha\", \"gamma\"]\n",
+    )?;
+    exec(
+        Command::Sync {
+            file: None,
+            dry_run: false,
+            refresh: false,
+            pin: false,
+            note: None,
+        },
+        &data,
+        &config,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(2));
+    let lock2 = state::read_lock(&data, 2)?;
+    assert!(lock2.packages.contains_key("alpha"));
+    assert!(!lock2.packages.contains_key("beta"));
+    assert!(lock2.packages.contains_key("gamma"));
+
+    // 3. Diff generation 1 -> 2 in JSON and text.
+    let diff_out = ui::SharedBuf::default();
+    let mut diff_ui = Ui::plain(diff_out.clone(), ui::SharedBuf::default());
+    exec(
+        Command::Diff {
+            from: None,
+            to: None,
+            json: true,
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut diff_ui,
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&diff_out.text())?;
+    assert_eq!(parsed["from"], 1);
+    assert_eq!(parsed["to"], 2);
+    assert_eq!(parsed["added"][0]["attr"], "gamma");
+    assert_eq!(parsed["removed"][0]["attr"], "beta");
+
+    // 4. GC with keep=1 must preserve pinned generation 1 and its store path (PKG_B).
+    exec(
+        Command::Gc {
+            keep: 1,
+            dry_run: false,
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    )?;
+    assert!(data.join("generations/1").is_dir());
+    assert!(store.join(store_name(PKG_B)?).is_dir());
+
+    // 5. Unpin generation 1, then GC prunes generation 1 and PKG_B.
+    exec(
+        Command::Unpin {
+            generation: Some(1),
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::read_pin(&data, 1)?, None);
+    exec(
+        Command::Gc {
+            keep: 1,
+            dry_run: false,
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    )?;
+    assert!(!data.join("generations/1").exists());
+    assert!(!store.join(store_name(PKG_B)?).exists());
+
+    // 6. Ephemeral run fetches PKG_B and exposes its include/ without mutating generation 2 or packages.toml.
+    let status = run(
+        Command::Run {
+            package: vec!["beta".into()],
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "test -f \"$KUIPER_EPHEMERAL/include/beta.h\"".into(),
+            ],
+        },
+        &data,
+        &config,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(status, ExitCode::SUCCESS);
+    assert_eq!(state::current(&data)?, Some(2));
+    assert!(!state::read_lock(&data, 2)?.packages.contains_key("beta"));
+
+    // Ephemeral run propagates non-zero exit codes cleanly.
+    let status = run(
+        Command::Run {
+            package: vec!["beta".into()],
+            command: vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(status, ExitCode::from(7));
+
+    // 7. Generations JSON includes pin metadata.
+    exec(
+        Command::Pin {
+            generation: None,
+            note: Some("good".into()),
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    )?;
+    let gen_out = ui::SharedBuf::default();
+    let mut gen_ui = Ui::plain(gen_out.clone(), ui::SharedBuf::default());
+    exec(
+        Command::Generations { json: true },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut gen_ui,
+    )?;
+    let gens: serde_json::Value = serde_json::from_str(&gen_out.text())?;
+    assert_eq!(gens[0]["generation"], 2);
+    assert_eq!(gens[0]["pinned"], true);
+    assert_eq!(gens[0]["note"], "good");
+
+    // 8. Upgrade-style diff shows changed version.
+    let catalog2 = Catalog(BTreeMap::from([
+        ("alpha".into(), pkg(PKG_A2, "2.0")),
+        ("beta".into(), pkg(PKG_B, "1.0")),
+        ("gamma".into(), pkg(PKG_C, "1.0")),
+    ]));
+    catalog2.save(&data.join("catalog.json.zst"))?;
+    let mut upgraded_lock = state::read_lock(&data, 2)?;
+    upgraded_lock.packages.insert(
+        "alpha".into(),
+        Installed {
+            package: pkg(PKG_A2, "2.0"),
+            force: false,
+        },
+    );
+    state::publish(
+        &data,
+        &store,
+        upgraded_lock.packages,
+        None,
+        None,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
+    let diff2_out = ui::SharedBuf::default();
+    let mut diff2_ui = Ui::plain(diff2_out.clone(), ui::SharedBuf::default());
+    exec(
+        Command::Diff {
+            from: Some(2),
+            to: Some(3),
+            json: false,
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut diff2_ui,
+    )?;
+    let text = diff2_out.text();
+    assert!(text.contains("Generation 2 → 3"));
+    assert!(text.contains("alpha") && text.contains("1.0 → 2.0"));
+    Ok(())
+}
+
+#[test]
+fn review_regressions_manifest_gc_roots_diff_and_ephemeral() -> Result<()> {
+    use Node::{Directory as Dir, File as Text};
+    const PKG_A: &str = "/nix/store/55555555555555555555555555555555-alpha-1";
+    const PKG_B: &str = "/nix/store/66666666666666666666666666666666-beta-1";
+
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let data = tmp.path().join("state");
+    let config = tmp.path().join("config");
+    fs::create_dir(&store)?;
+    fs::create_dir(&data)?;
+    fs::create_dir(&config)?;
+
+    let key = SigningKey::from_bytes(&[13; 32]);
+    let verified = key.verifying_key();
+    let mut cache = Cache::default();
+    cache.insert(
+        &key,
+        PKG_A,
+        &[],
+        Dir(&[("include", Dir(&[("alpha.h", Text("/* a */"))]))]),
+    )?;
+    cache.insert(
+        &key,
+        PKG_B,
+        &[],
+        Dir(&[("include", Dir(&[("beta.h", Text("/* b */"))]))]),
+    )?;
+
+    let catalog = Catalog(BTreeMap::from([
+        (
+            "alpha".into(),
+            Package {
+                version: "1.0".into(),
+                description: "Alpha".into(),
+                main_program: Some("sh".into()), // deliberately not in PKG_A/bin
+                bin: vec![],
+                paths: vec![PKG_A.into()],
+                dev: None,
+            },
+        ),
+        (
+            "beta".into(),
+            Package {
+                version: "1.0".into(),
+                description: "Beta".into(),
+                main_program: None,
+                bin: vec![],
+                paths: vec![PKG_B.into()],
+                dev: None,
+            },
+        ),
+    ]));
+    catalog.save(&data.join("catalog.json.zst"))?;
+    let mut ui = Ui::plain(ui::SharedBuf::default(), ui::SharedBuf::default());
+
+    // 1. Malformed manifests (unknown fields or missing `packages`) are rejected.
+    fs::write(config.join("packages.toml"), "pakages = [\"alpha\"]\n")?;
+    assert!(state::read_manifest(&config.join("packages.toml")).is_err());
+    fs::write(config.join("packages.toml"), "")?;
+    assert!(state::read_manifest(&config.join("packages.toml")).is_err());
+
+    // 2. Unsynced packages.toml edits are not clobbered by `add` or `remove`.
+    fs::write(config.join("packages.toml"), "packages = [\"alpha\"]\n")?;
+    let err = run(
+        Command::Add {
+            package: vec!["beta".into()],
+            dry_run: false,
+            force: false,
+            pin: false,
+            note: None,
+        },
+        &data,
+        &config,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    );
+    assert!(err.is_err());
+    assert_eq!(state::current(&data)?, None);
+    assert_eq!(
+        fs::read_to_string(config.join("packages.toml"))?,
+        "packages = [\"alpha\"]\n"
+    );
+
+    // Sync brings active generation into alignment, then `add --force` works.
+    exec(
+        Command::Sync {
+            file: None,
+            dry_run: false,
+            refresh: false,
+            pin: false,
+            note: None,
+        },
+        &data,
+        &config,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(1));
+    exec(
+        Command::Add {
+            package: vec!["alpha".into()],
+            dry_run: false,
+            force: true,
+            pin: false,
+            note: None,
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(2));
+
+    // 3. Diff distinguishes force-only changes from actual rebuilds in text and JSON.
+    let diff_json = ui::SharedBuf::default();
+    let mut diff_json_ui = Ui::plain(diff_json.clone(), ui::SharedBuf::default());
+    exec(
+        Command::Diff {
+            from: Some(1),
+            to: Some(2),
+            json: true,
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut diff_json_ui,
+    )?;
+    let parsed: serde_json::Value = serde_json::from_str(&diff_json.text())?;
+    assert_eq!(parsed["changed"][0]["kind"], "force");
+    assert_eq!(parsed["changed"][0]["from_force"], false);
+    assert_eq!(parsed["changed"][0]["to_force"], true);
+
+    let diff_text = ui::SharedBuf::default();
+    let mut diff_text_ui = Ui::plain(diff_text.clone(), ui::SharedBuf::default());
+    exec(
+        Command::Diff {
+            from: Some(1),
+            to: Some(2),
+            json: false,
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut diff_text_ui,
+    )?;
+    assert!(diff_text.text().contains("--force"));
+    assert!(!diff_text.text().contains("rebuilt"));
+
+    // 4. Unwritable config path leaves active generation unchanged on add and rollback.
+    let bad_config = tmp.path().join("not-a-dir");
+    fs::write(&bad_config, "blocker")?;
+    let bad_rollback = run(
+        Command::Rollback { generation: None },
+        &data,
+        &bad_config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    );
+    assert!(bad_rollback.is_err());
+    assert_eq!(state::current(&data)?, Some(2));
+
+    // 5. Live EphemeralRoot protects unreferenced store paths from GC; dropping lets GC reclaim.
+    let closure = {
+        let store_lock = kuiper_store::StoreLock::acquire(&store)?;
+        let canonical = store.canonicalize()?;
+        let closure =
+            fetch::install_locked(&cache, &verified, &canonical, [PKG_B.into()], &store_lock)?;
+        let root = state::EphemeralRoot::register(&canonical, &closure, &store_lock)?;
+        drop(store_lock);
+        exec(
+            Command::Gc {
+                keep: 1,
+                dry_run: false,
+            },
+            &data,
+            &config,
+            &store,
+            &Cache::default(),
+            &verified,
+            &mut ui,
+        )?;
+        assert!(store.join(store_name(PKG_B)?).is_dir());
+        drop(root);
+        closure
+    };
+    assert!(closure.contains(PKG_B));
+    exec(
+        Command::Gc {
+            keep: 1,
+            dry_run: false,
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    )?;
+    assert!(!store.join(store_name(PKG_B)?).exists());
+
+    // 6. Inferred `run` executable missing from temporary profile fails instead of running host `sh`.
+    let inferred_err = run(
+        Command::Run {
+            package: vec!["alpha".into()],
+            command: vec![],
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    );
+    assert!(inferred_err.is_err());
+
+    // 7. Ephemeral `run` does not leak ephemeral temp dir via LD_RUN_PATH, and clap parses `-- <cmd> --flag`.
+    let parsed_cli = Cli::try_parse_from(["kuiper", "run", "alpha", "--", "sh", "-c", "true"])?;
+    assert!(matches!(
+        parsed_cli.command,
+        Some(Command::Run { ref package, ref command })
+            if package == &["alpha"] && command == &["sh", "-c", "true"]
+    ));
+    let status = run(
+        Command::Run {
+            package: vec!["alpha".into()],
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "case \":${LD_RUN_PATH:-}:\" in *\"$KUIPER_EPHEMERAL\"*) exit 1 ;; *) exit 0 ;; esac"
+                    .into(),
+            ],
+        },
+        &data,
+        &config,
+        &store,
+        &Cache::default(),
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(status, ExitCode::SUCCESS);
     Ok(())
 }

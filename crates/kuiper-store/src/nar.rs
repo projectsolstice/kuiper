@@ -223,8 +223,19 @@ pub(crate) fn realise(store: &Path, info: &NarInfo, archive: impl Read) -> Resul
         let leaf = tmp.path().join("node");
         let tree = if dir { tmp.path() } else { &leaf };
         seal(tree)?;
-        fs::rename(tree, store.join(name))?;
-        Ok(dir)
+        match fs::rename(tree, store.join(name)) {
+            Ok(()) => Ok(dir),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty
+                ) && store.join(name).symlink_metadata().is_ok() =>
+            {
+                unseal(tmp.path())?;
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
     })();
     match result {
         Ok(true) => {

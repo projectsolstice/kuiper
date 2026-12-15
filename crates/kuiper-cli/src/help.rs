@@ -14,11 +14,17 @@ const PLACEMENT: &[(&str, &str)] = &[
     ("add", "Packages"),
     ("remove", "Packages"),
     ("upgrade", "Packages"),
+    ("sync", "Packages"),
     ("preinstall", "Packages"),
+    ("run", "Packages"),
+    ("shell", "Packages"),
     ("list", "Packages"),
     ("search", "Packages"),
     ("info", "Packages"),
     ("generations", "Maintenance"),
+    ("diff", "Maintenance"),
+    ("pin", "Maintenance"),
+    ("unpin", "Maintenance"),
     ("rollback", "Maintenance"),
     ("gc", "Maintenance"),
 ];
@@ -132,8 +138,11 @@ fn usage_args(c: &clap::Command) -> String {
                 .map_or_else(|| a.get_id().to_string(), ToString::to_string);
             let many = a.get_num_args().is_some_and(|n| n.max_values() > 1);
             let dots = if many { "..." } else { "" };
+            let prefix = if a.is_last_set() { " -- " } else { " " };
             if a.is_required_set() {
-                out.push_str(&format!(" <{name}>{dots}"));
+                out.push_str(&format!("{prefix}<{name}>{dots}"));
+            } else if a.is_last_set() {
+                out.push_str(&format!(" [-- <{name}>{dots}]"));
             } else {
                 out.push_str(&format!(" [{name}]{dots}"));
             }
