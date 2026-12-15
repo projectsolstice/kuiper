@@ -485,66 +485,80 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
     fs::write(&list_file, "packages = [\"alpha\", \"beta\"]\n")?;
 
     let mut ui = Ui::plain(ui::SharedBuf::default(), ui::SharedBuf::default());
-    let pre = |dry_run: bool, reapply: bool| Command::Preinstall {
+    let mut notifications: Vec<notify::Message> = Vec::new();
+    let pre = |dry_run: bool, reapply: bool, no_notify: bool| Command::Preinstall {
         dir: Some(lists.clone()),
         dry_run,
         reapply,
+        no_notify,
     };
 
-    // Dry run does not mutate generations or preinstall.toml.
-    exec(
-        pre(true, false),
+    // Dry run does not mutate generations, preinstall.toml, or notify.
+    let code = run_with_notifier(
+        pre(true, false, false),
         &data,
         &config,
         &store,
         &Cache::default(),
         &verified,
         &mut ui,
+        &mut |msg, _| notifications.push(msg.clone()),
     )?;
+    assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(state::current(&data)?, None);
     assert!(!data.join(preinstall::STATE_FILE).exists());
+    assert!(notifications.is_empty());
 
-    // Failed fetch leaves preinstall.toml unwritten so a later retry works.
-    let broken = run(
-        pre(false, false),
+    // Failed fetch leaves preinstall.toml unwritten and does not notify.
+    let broken = run_with_notifier(
+        pre(false, false, false),
         &data,
         &config,
         &store,
         &Cache::default(),
         &verified,
         &mut ui,
+        &mut |msg, _| notifications.push(msg.clone()),
     );
     assert!(broken.is_err());
     assert_eq!(state::current(&data)?, None);
     assert!(!data.join(preinstall::STATE_FILE).exists());
+    assert!(notifications.is_empty());
 
-    // Real preinstall creates generation 1 and records both packages.
-    exec(
-        pre(false, false),
+    // Real preinstall creates generation 1, records both packages, and notifies.
+    let code = run_with_notifier(
+        pre(false, false, false),
         &data,
         &config,
         &store,
         &cache,
         &verified,
         &mut ui,
+        &mut |msg, _| notifications.push(msg.clone()),
     )?;
+    assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(state::current(&data)?, Some(1));
     let applied = preinstall::read_applied(&data)?;
     assert_eq!(applied, BTreeSet::from(["alpha".into(), "beta".into()]));
+    assert_eq!(notifications, vec![notify::preinstall_message(2)]);
+    notifications.clear();
 
-    // Second run is a zero-network no-op.
-    exec(
-        pre(false, false),
+    // Second run is a zero-network no-op and does not notify.
+    let code = run_with_notifier(
+        pre(false, false, false),
         &data,
         &config,
         &store,
         &Cache::default(),
         &verified,
         &mut ui,
+        &mut |msg, _| notifications.push(msg.clone()),
     )?;
+    assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(state::current(&data)?, Some(1));
+    assert!(notifications.is_empty());
 
-    // User removes alpha; subsequent preinstall leaves it removed.
+    // User removes alpha; subsequent preinstall leaves it removed and does not notify.
     exec(
         Command::Remove {
             package: vec!["alpha".into()],
@@ -560,47 +574,56 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
         &mut ui,
     )?;
     assert_eq!(state::current(&data)?, Some(2));
-    exec(
-        pre(false, false),
+    let code = run_with_notifier(
+        pre(false, false, false),
         &data,
         &config,
         &store,
         &Cache::default(),
         &verified,
         &mut ui,
+        &mut |msg, _| notifications.push(msg.clone()),
     )?;
+    assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(state::current(&data)?, Some(2));
     assert!(!state::read_lock(&data, 2)?.packages.contains_key("alpha"));
+    assert!(notifications.is_empty());
 
-    // Adding gamma to the list installs only gamma, keeping alpha removed.
+    // Adding gamma with --no-notify installs only gamma and suppresses notification.
     fs::write(&list_file, "packages = [\"alpha\", \"beta\", \"gamma\"]\n")?;
-    exec(
-        pre(false, false),
+    let code = run_with_notifier(
+        pre(false, false, true),
         &data,
         &config,
         &store,
         &cache,
         &verified,
         &mut ui,
+        &mut |msg, _| notifications.push(msg.clone()),
     )?;
+    assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(state::current(&data)?, Some(3));
     let lock = state::read_lock(&data, 3)?;
     assert!(!lock.packages.contains_key("alpha"));
     assert!(lock.packages.contains_key("beta"));
     assert!(lock.packages.contains_key("gamma"));
+    assert!(notifications.is_empty());
 
-    // --reapply restores the user-removed package.
-    exec(
-        pre(false, true),
+    // --reapply restores the user-removed package and notifies for 1 package.
+    let code = run_with_notifier(
+        pre(false, true, false),
         &data,
         &config,
         &store,
         &cache,
         &verified,
         &mut ui,
+        &mut |msg, _| notifications.push(msg.clone()),
     )?;
+    assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(state::current(&data)?, Some(4));
     assert!(state::read_lock(&data, 4)?.packages.contains_key("alpha"));
+    assert_eq!(notifications, vec![notify::preinstall_message(1)]);
     Ok(())
 }
 

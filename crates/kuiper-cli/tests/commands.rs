@@ -78,7 +78,8 @@ fn cached_catalog_is_available_from_the_binary() -> Result<(), Box<dyn std::erro
 
     let output = kuiper(data).args(["help", "preinstall"]).output()?;
     assert!(output.status.success());
-    assert!(String::from_utf8(output.stdout)?.contains("kuiper preinstall"));
+    let help_stdout = String::from_utf8(output.stdout)?;
+    assert!(help_stdout.contains("kuiper preinstall") && help_stdout.contains("--no-notify"));
 
     // Sync dry-run reads ~/.config/kuiper/packages.toml without mutating state.
     let config = data.join("config");
