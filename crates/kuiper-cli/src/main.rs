@@ -1,4 +1,5 @@
 mod help;
+mod notify;
 mod preinstall;
 mod profile;
 mod state;
@@ -197,6 +198,9 @@ enum Command {
         /// Reinstall declared packages even if previously applied and removed
         #[arg(long)]
         reapply: bool,
+        /// Do not send a desktop notification when finished
+        #[arg(long)]
+        no_notify: bool,
     },
 }
 
@@ -215,7 +219,7 @@ fn main() -> ExitCode {
         let data = state::data_dir()?;
         let config = state::config_dir()?;
         let store = cli.store.unwrap_or_else(kuiper_store::fetch::store_dir);
-        run(
+        run_with_notifier(
             command,
             &data,
             &config,
@@ -223,6 +227,7 @@ fn main() -> ExitCode {
             &http_agent(),
             &cache_key(),
             &mut ui,
+            &mut notify_session,
         )
     })();
     match result {
@@ -582,6 +587,27 @@ fn ensure_manifest_in_sync(
     Ok(())
 }
 
+fn notify_session(msg: &notify::Message, ui: &mut Ui) {
+    match notify::try_send(msg) {
+        Ok(true) => {
+            if ui.err.verbose {
+                ui.step("Sent desktop notification");
+            }
+        }
+        Ok(false) => {
+            if ui.err.verbose {
+                ui.step("Skipped desktop notification (no notification service on session bus)");
+            }
+        }
+        Err(e) => {
+            if ui.err.verbose {
+                ui.step(format_args!("Skipped desktop notification ({e})"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn run(
     command: Command,
     data: &Path,
@@ -590,6 +616,29 @@ fn run(
     fetcher: &impl Fetcher,
     key: &ed25519_dalek::VerifyingKey,
     ui: &mut Ui,
+) -> Result<ExitCode> {
+    run_with_notifier(
+        command,
+        data,
+        config,
+        store,
+        fetcher,
+        key,
+        ui,
+        &mut |_, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_notifier(
+    command: Command,
+    data: &Path,
+    config: &Path,
+    store: &Path,
+    fetcher: &impl Fetcher,
+    key: &ed25519_dalek::VerifyingKey,
+    ui: &mut Ui,
+    on_notify: &mut dyn FnMut(&notify::Message, &mut Ui),
 ) -> Result<ExitCode> {
     match command {
         Command::Run { package, command } => {
@@ -634,6 +683,7 @@ fn run(
 
     let mut changes: Vec<(&'static str, String, String, String)> = Vec::new();
     let mut record_applied: Option<BTreeSet<String>> = None;
+    let mut notify_preinstall = false;
     let mut update_manifest = false;
     let mut publish_pin: Option<Option<String>> = None;
     let mut lock = active
@@ -1168,6 +1218,7 @@ fn run(
             dir,
             dry_run,
             reapply,
+            no_notify,
         } => {
             let declared = preinstall::declared(dir.as_deref())?;
             if declared.is_empty() {
@@ -1202,6 +1253,7 @@ fn run(
             }
             applied.extend(candidates);
             record_applied = Some(applied);
+            notify_preinstall = !no_notify;
             update_manifest = true;
             dry_run
         }
@@ -1235,6 +1287,11 @@ fn run(
         }
         let elapsed = started.elapsed().as_secs_f32();
         ui.done(format_args!("Activated generation {n} ({elapsed:.1}s)"));
+        drop(_guard);
+        if notify_preinstall {
+            let msg = notify::preinstall_message(changes.len());
+            on_notify(&msg, ui);
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
