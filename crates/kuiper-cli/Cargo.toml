@@ -24,8 +24,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 toml = "0.9"
-
 ed25519-dalek = "2"
+terminal_size = "0.4"
+
 [dev-dependencies]
 base64 = "0.22"
 sha2 = "0.10"

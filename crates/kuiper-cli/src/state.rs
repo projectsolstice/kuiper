@@ -113,30 +113,69 @@ pub fn switch(data: &Path, n: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn publish(
-    data: &Path,
+/// A store locked for this run, and what its next generation needs from
+/// the cache.
+pub struct Staged {
+    _guard: File,
+    pub store: PathBuf,
+    pub plan: fetch::Plan,
+}
+
+fn roots(packages: &BTreeMap<String, Installed>) -> impl Iterator<Item = String> + '_ {
+    packages.values().flat_map(|p| p.package.outputs().cloned())
+}
+
+/// What `packages` would download, without locking or changing anything:
+/// for dry runs.
+pub fn resolve(
     store: &Path,
-    packages: BTreeMap<String, Installed>,
+    packages: &BTreeMap<String, Installed>,
     fetcher: &impl Fetcher,
     key: &ed25519_dalek::VerifyingKey,
     ui: &mut Ui,
-) -> Result<u64> {
-    let _guard = directory_lock(store, true)?;
+) -> Result<fetch::Plan> {
+    ui.step("Resolving dependencies");
+    Ok(fetch::resolve(fetcher, key, store, roots(packages))?)
+}
+
+/// Locks the store and works out what `packages` need from the cache, so
+/// the change list can say how much each row downloads before it starts.
+pub fn stage(
+    data: &Path,
+    store: &Path,
+    packages: &BTreeMap<String, Installed>,
+    fetcher: &impl Fetcher,
+    key: &ed25519_dalek::VerifyingKey,
+    ui: &mut Ui,
+) -> Result<Staged> {
+    let guard = directory_lock(store, true)?.context("locking the store")?;
     let store = store.canonicalize()?;
     ensure_store(data, &store)?;
     register_profile(data, &store)?;
+    let plan = resolve(&store, packages, fetcher, key, ui)?;
+    Ok(Staged {
+        _guard: guard,
+        store,
+        plan,
+    })
+}
 
+/// Builds the next generation from a staged store whose downloads are
+/// in, and activates it.
+pub fn publish(
+    data: &Path,
+    staged: Staged,
+    packages: BTreeMap<String, Installed>,
+    ui: &mut Ui,
+) -> Result<u64> {
     let base = data.join("generations");
     fs::create_dir_all(&base)?;
     let last = generations(data)?.last().copied().unwrap_or(0);
     let n = last.checked_add(1).context("generation number overflow")?;
-    let roots = packages.values().flat_map(|p| p.package.outputs().cloned());
-    ui.err.fetched("Fetching the package closure", "");
-    let closure = fetch::install(fetcher, key, &store, roots)?;
     let lock = Lock {
         packages,
-        closure,
-        store,
+        closure: staged.plan.closure,
+        store: staged.store,
     };
     let tmp = tempfile::Builder::new().prefix(".tmp-").tempdir_in(base)?;
     let dest = tmp.path();
@@ -256,25 +295,130 @@ pub fn collect(data: &Path, store: &Path, keep: usize, dry_run: bool, ui: &mut U
         Err(e) => return Err(e.into()),
     }
     let paths = gc::unreachable(&store, closures)?;
-    let action = if dry_run { "Would remove" } else { "Removed" };
+    let freed: u64 = paths
+        .iter()
+        .filter_map(|p| kuiper_store::nar_size(&store, p))
+        .sum();
+    let mut rows: Vec<(String, String)> = Vec::new();
     for (_, n) in dead {
+        let count = read_lock(&data, *n)
+            .map(|l| crate::ui::plural(l.packages.len(), "package"))
+            .unwrap_or_default();
         if !dry_run {
             fs::remove_dir_all(data.join(format!("generations/{n}")))?;
         }
-        ui.out.symbol(
-            crate::ui::SYM_REMOVED,
-            format_args!("{action} generation {n}"),
+        rows.push((format!("generation {n}"), count));
+    }
+    if !paths.is_empty() {
+        if !dry_run {
+            ui.step(format_args!(
+                "Removing {}",
+                crate::ui::plural(paths.len(), "store path")
+            ));
+            gc::remove(&store, &paths)?;
+        }
+        if ui.out.verbose {
+            for path in &paths {
+                let name = kuiper_store::store_name(path).map_or(path.as_str(), |n| &n[33..]);
+                let size = kuiper_store::nar_size(&store, path)
+                    .map(crate::ui::bytes)
+                    .unwrap_or_default();
+                rows.push((name.to_owned(), size));
+            }
+        }
+        rows.push((
+            crate::ui::plural(paths.len(), "store path"),
+            crate::ui::bytes(freed),
+        ));
+    }
+    let st = ui.out.style;
+    if dry_run && !rows.is_empty() {
+        ui.out.line(st.dim("Would remove:"));
+    }
+    let w = rows.iter().map(|(n, _)| n.len()).max().unwrap_or(0).max(12) + 2;
+    for (name, detail) in &rows {
+        ui.out.line(
+            format_args!(
+                "{} {}{}",
+                st.red(crate::ui::SYM_REMOVED),
+                crate::ui::pad(&st.bold(name), w),
+                st.dim(detail)
+            )
+            .to_string()
+            .trim_end(),
         );
-    }
-    if !dry_run {
-        gc::remove(&store, &paths)?;
-    }
-    for path in &paths {
-        ui.out
-            .symbol(crate::ui::SYM_REMOVED, format_args!("{action} {path}"));
     }
     if paths.is_empty() {
         ui.done("No unreferenced store paths");
+    } else if !dry_run {
+        ui.done(format_args!("Freed {}", crate::ui::bytes(freed)));
     }
     Ok(())
+}
+
+impl Lock {
+    /// The store this generation's paths live in.
+    pub fn store(&self) -> &Path {
+        &self.store
+    }
+
+    /// Bytes kuiper realised for the whole closure, from the narinfos it
+    /// kept. Paths that were in the store before aren't counted.
+    pub fn disk_size(&self) -> u64 {
+        self.closure
+            .iter()
+            .filter_map(|p| kuiper_store::nar_size(&self.store, p))
+            .sum()
+    }
+
+    /// What changed since `prev`: `+ jq  - htop  ↑ bat, fd, +2`.
+    pub fn diff(&self, prev: &Lock, st: crate::ui::Style) -> String {
+        use crate::ui::{SYM_ADDED, SYM_REMOVED, SYM_UPGRADED};
+        let names = |from: &Lock, keep: &dyn Fn(&str) -> bool| -> Vec<String> {
+            from.packages.keys().filter(|n| keep(n)).cloned().collect()
+        };
+        let groups = [
+            (SYM_ADDED, names(self, &|n| !prev.packages.contains_key(n))),
+            (
+                SYM_REMOVED,
+                names(prev, &|n| !self.packages.contains_key(n)),
+            ),
+            (
+                SYM_UPGRADED,
+                names(self, &|n| {
+                    let new = self.packages.get(n).map(|p| &p.package);
+                    prev.packages
+                        .get(n)
+                        .is_some_and(|old| Some(&old.package) != new)
+                }),
+            ),
+        ];
+        groups
+            .iter()
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(sym, names)| {
+                let sym = match *sym {
+                    SYM_REMOVED => st.red(sym),
+                    SYM_UPGRADED => st.yellow(sym),
+                    _ => st.green(sym),
+                };
+                let list = if names.len() <= 3 {
+                    names.join(", ")
+                } else {
+                    format!("{}, +{}", names[..2].join(", "), names.len() - 2)
+                };
+                format!("{sym} {list}")
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+    }
+}
+
+/// How long ago generation `n` was built, from its directory's mtime.
+pub fn age(data: &Path, n: u64) -> Option<String> {
+    let built = fs::metadata(data.join(format!("generations/{n}")))
+        .and_then(|m| m.modified())
+        .ok()?;
+    let secs = built.elapsed().map_or(0, |d| d.as_secs());
+    Some(crate::ui::ago(secs))
 }

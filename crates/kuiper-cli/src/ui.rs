@@ -67,17 +67,22 @@ impl Style {
     }
 }
 
-/// The status line steps share on a terminal. Both streams hold it, so
-/// whatever either prints first erases the step it would otherwise land
-/// beside.
+/// The live area at the bottom of a terminal: one status line for steps,
+/// or several lines of progress. Both streams hold it, so whatever either
+/// prints first erases it, and the next update draws it again below.
 struct Live {
-    /// stderr is a terminal and `-v` wasn't given.
+    /// Steps share the status line: stderr is a terminal and `-v` wasn't
+    /// given.
     on: Cell<bool>,
-    /// A step is on screen, without its newline.
-    shown: Cell<bool>,
+    /// stderr is a terminal that can erase lines, so progress can be
+    /// drawn, `-v` or not.
+    tty: bool,
+    /// How many lines are on screen, the last without its newline.
+    shown: Cell<usize>,
     /// Where it is drawn: stderr.
     w: RefCell<Box<dyn Write>>,
     width: usize,
+    height: usize,
 }
 
 impl Live {
@@ -85,27 +90,47 @@ impl Live {
     fn off() -> Self {
         Self {
             on: Cell::new(false),
-            shown: Cell::new(false),
+            tty: false,
+            shown: Cell::new(0),
             w: RefCell::new(Box::new(io::sink())),
             width: 0,
+            height: 0,
+        }
+    }
+
+    /// The codes that erase what is on screen, leaving the cursor where
+    /// its first line began.
+    fn erase(&self) -> String {
+        match self.shown.replace(0) {
+            0 => String::new(),
+            1 => Style::clear_line().to_owned(),
+            n => format!("\r{ESC}[{}A{ESC}[J", n - 1),
         }
     }
 
     fn clear(&self) {
-        if self.shown.replace(false) {
+        let erase = self.erase();
+        if !erase.is_empty() {
             let mut w = self.w.borrow_mut();
-            let _ = write!(w, "{}", Style::clear_line());
+            let _ = write!(w, "{erase}");
             let _ = w.flush();
         }
     }
 
-    /// Replaces the status line with `text`, cut to the terminal.
-    fn draw(&self, text: &str) {
+    /// Replaces the live area with `lines`, each cut to the terminal so
+    /// none wraps, in one write so it doesn't flicker.
+    fn draw(&self, lines: &[String]) {
+        let mut out = self.erase();
+        let lines: Vec<_> = lines
+            .iter()
+            .take(self.height.saturating_sub(1).max(1))
+            .map(|l| format!("  {}", truncate(l, self.width.saturating_sub(3))))
+            .collect();
+        out.push_str(&lines.join("\n"));
         let mut w = self.w.borrow_mut();
-        let text = truncate(text, self.width.saturating_sub(3));
-        let _ = write!(w, "{}  {text}", Style::clear_line());
+        let _ = write!(w, "{out}");
         let _ = w.flush();
-        self.shown.set(true);
+        self.shown.set(lines.len());
     }
 }
 
@@ -152,7 +177,7 @@ impl Stream {
     /// own.
     pub fn status(&mut self, text: impl Display) {
         if self.live.on.get() {
-            self.live.draw(&text.to_string());
+            self.live.draw(&[text.to_string()]);
         } else {
             self.line(text);
         }
@@ -212,11 +237,15 @@ impl Ui {
     pub fn new() -> Self {
         let stderr = io::stderr();
         let dumb = std::env::var_os("TERM").is_none_or(|t| t == "dumb");
+        let tty = stderr.is_terminal() && !dumb;
+        let (width, height) = size();
         let live = Rc::new(Live {
-            on: Cell::new(stderr.is_terminal() && !dumb),
-            shown: Cell::new(false),
+            on: Cell::new(tty),
+            tty,
+            shown: Cell::new(0),
             w: RefCell::new(Box::new(io::stderr())),
-            width: width(),
+            width,
+            height,
         });
         Self {
             out: Stream::terminal(io::stdout(), Rc::clone(&live)),
@@ -225,7 +254,7 @@ impl Ui {
     }
 
     /// `-v`: every step on a line of its own, lists whole, generation
-    /// numbers in the results.
+    /// numbers in the results. Progress stays live at the bottom.
     pub fn set_verbose(&mut self, verbose: bool) {
         self.out.verbose = verbose;
         self.err.verbose = verbose;
@@ -262,9 +291,11 @@ impl Ui {
         let ui = Self::plain(out, err.clone());
         let live = Rc::new(Live {
             on: Cell::new(true),
-            shown: Cell::new(false),
+            tty: true,
+            shown: Cell::new(0),
             w: RefCell::new(Box::new(err)),
             width,
+            height: 24,
         });
         Self {
             out: Stream {
@@ -281,6 +312,29 @@ impl Ui {
         let sym = self.err.style.cyan(SYM_STEP);
         let msg = msg.to_string().replace('\n', "\n    ");
         self.err.status(format_args!("{sym} {msg}"));
+    }
+
+    /// Whether [`Ui::progress`] draws anything: stderr is a terminal.
+    pub fn is_live(&self) -> bool {
+        self.err.live.tty
+    }
+
+    /// Replaces the live area with `lines` on a terminal (indented like
+    /// every other line); does nothing elsewhere. An empty slice clears it.
+    pub fn progress(&mut self, lines: &[String]) {
+        if !self.err.live.tty {
+            return;
+        }
+        if lines.is_empty() {
+            self.err.live.clear();
+        } else {
+            self.err.live.draw(lines);
+        }
+    }
+
+    /// How many lines the live area can hold without scrolling.
+    pub fn live_height(&self) -> usize {
+        self.err.live.height.saturating_sub(1).max(1)
     }
 
     /// Reports success, on stdout.
@@ -377,6 +431,27 @@ pub fn pad(s: &str, w: usize) -> String {
     format!("{s}{}", " ".repeat(w - n))
 }
 
+/// Left-pads `s` with spaces to `w` visible columns: right-aligns it.
+pub fn pad_left(s: &str, w: usize) -> String {
+    format!("{}{s}", " ".repeat(w.saturating_sub(visible_len(s))))
+}
+
+/// How long ago, roughly: `just now`, `5m ago`, `2h ago`, `3d ago`,
+/// `5w ago`, `4mo ago`, `2y ago`.
+pub fn ago(secs: u64) -> String {
+    const H: u64 = 3600;
+    const D: u64 = 24 * H;
+    match secs {
+        0..60 => "just now".to_owned(),
+        60..H => format!("{}m ago", secs / 60),
+        H..D => format!("{}h ago", secs / H),
+        _ if secs < 14 * D => format!("{}d ago", secs / D),
+        _ if secs < 60 * D => format!("{}w ago", secs / (7 * D)),
+        _ if secs < 365 * D => format!("{}mo ago", secs / (30 * D)),
+        _ => format!("{}y ago", secs / (365 * D)),
+    }
+}
+
 /// `plural(1, "package")` is "1 package", `plural(2, "match")` "2 matches".
 pub fn plural(n: usize, word: &str) -> String {
     let suffix = match n {
@@ -420,13 +495,75 @@ pub fn truncate(s: &str, w: usize) -> String {
     out
 }
 
-/// The terminal's width, from `COLUMNS`, else 100 as in nx 0.x.
-pub fn width() -> usize {
-    std::env::var("COLUMNS")
-        .ok()
-        .and_then(|c| c.parse().ok())
-        .filter(|&w| w > 20)
-        .unwrap_or(100)
+/// stderr's size as (columns, rows); else `COLUMNS`/`LINES`, else 100
+/// by 24 as in nx 0.x.
+fn size() -> (usize, usize) {
+    let env = |var: &str, min: usize| {
+        std::env::var(var)
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .filter(|&n| n > min)
+    };
+    match terminal_size::terminal_size_of(io::stderr()) {
+        Some((w, h)) if w.0 > 20 => (usize::from(w.0), usize::from(h.0)),
+        _ => (
+            env("COLUMNS", 20).unwrap_or(100),
+            env("LINES", 2).unwrap_or(24),
+        ),
+    }
+}
+
+/// Bytes for people: `40 kB`, `8.3 MB`, `412 MB`, `1.2 GB`.
+pub fn bytes(n: u64) -> String {
+    let (unit, div) = unit(n);
+    format!("{} {unit}", decimal(n as f64 / div))
+}
+
+/// `4.1 / 8.3 MB`, in the total's unit, with the done part padded to the
+/// total's width so a redrawn line doesn't jitter.
+pub fn ratio(done: u64, total: u64) -> String {
+    let (unit, div) = unit(total);
+    let t = decimal(total as f64 / div);
+    let d = decimal(done.min(total) as f64 / div);
+    format!("{d:>w$} / {t} {unit}", w = t.len())
+}
+
+fn unit(n: u64) -> (&'static str, f64) {
+    [("GB", 1e9), ("MB", 1e6), ("kB", 1e3)]
+        .into_iter()
+        .find(|(_, d)| n as f64 >= d * 0.995)
+        .unwrap_or(("B", 1.0))
+}
+
+/// One decimal under ten, none above: `8.3`, `41`.
+fn decimal(x: f64) -> String {
+    if x < 9.95 {
+        format!("{x:.1}")
+    } else {
+        format!("{x:.0}")
+    }
+}
+
+/// `7s`, `1m 05s`.
+pub fn duration(secs: f64) -> String {
+    let s = secs.round() as u64;
+    if s < 60 {
+        format!("{s}s")
+    } else {
+        format!("{}m {:02}s", s / 60, s % 60)
+    }
+}
+
+/// A `━━━━╸───` bar `w` columns wide, filled to `frac`.
+pub fn bar(st: Style, frac: f64, w: usize) -> String {
+    let filled = frac.clamp(0.0, 1.0) * w as f64;
+    let full = (filled as usize).min(w);
+    let half = usize::from(filled - full as f64 >= 0.5 && full < w);
+    format!(
+        "{}{}",
+        st.cyan(&format!("{}{}", "━".repeat(full), "╸".repeat(half))),
+        st.dim(&"─".repeat(w - full - half))
+    )
 }
 
 /// A cloneable in-memory writer for tests.
@@ -477,5 +614,36 @@ mod tests {
         assert!(err.text().contains("  › Installing"));
         assert!(err.text().ends_with(Style::clear_line()));
         assert_eq!(out.text(), "  ✓ Generation 2\n");
+    }
+
+    #[test]
+    fn live_area_of_several_lines_is_erased_whole() {
+        let out = SharedBuf::default();
+        let err = SharedBuf::default();
+        let mut ui = Ui::live(out.clone(), err.clone(), 80);
+        ui.progress(&["one".into(), "two".into(), "three".into()]);
+        assert!(err.text().ends_with("  one\n  two\n  three"));
+        ui.done("Done");
+        assert!(err.text().ends_with("\r\x1b[2A\x1b[J"));
+        // Nothing is drawn where stderr isn't a terminal.
+        let quiet = SharedBuf::default();
+        let mut ui = Ui::plain(SharedBuf::default(), quiet.clone());
+        ui.progress(&["one".into()]);
+        assert_eq!(quiet.text(), "");
+    }
+
+    #[test]
+    fn formats_sizes_and_progress() {
+        assert_eq!(bytes(40_000), "40 kB");
+        assert_eq!(bytes(8_300_000), "8.3 MB");
+        assert_eq!(bytes(1_234_000_000), "1.2 GB");
+        assert_eq!(bytes(12), "12 B");
+        assert_eq!(ratio(4_100_000, 412_000_000), "4.1 / 412 MB");
+        assert_eq!(ratio(170_000_000, 412_000_000), "170 / 412 MB");
+        assert_eq!(duration(65.0), "1m 05s");
+        assert_eq!(ago(30), "just now");
+        assert_eq!(ago(7_200), "2h ago");
+        assert_eq!(ago(20 * 86_400), "2w ago");
+        assert_eq!(bar(Style::default(), 0.55, 10), "━━━━━╸────");
     }
 }

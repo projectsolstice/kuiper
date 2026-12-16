@@ -1,3 +1,4 @@
+mod changes;
 mod help;
 mod preinstall;
 mod profile;
@@ -8,11 +9,12 @@ mod ui;
 mod tests;
 
 use anyhow::{Context, Result};
+use changes::Change;
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use kuiper_store::catalog::{Catalog, DEFAULT_URL, Package};
 use kuiper_store::fetch::{Fetcher, cache_key, http_agent};
 use state::Installed;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -207,7 +209,7 @@ fn pkg_summary(package: &Package) -> String {
 
 fn insert_package(
     lock: &mut state::Lock,
-    changes: &mut Vec<(&'static str, String, String, String)>,
+    changes: &mut Vec<Change>,
     attr: &str,
     package: &Package,
     force: bool,
@@ -215,12 +217,13 @@ fn insert_package(
     if let Some(installed) = lock.packages.get_mut(attr) {
         if force && !installed.force {
             installed.force = true;
-            changes.push((
-                ui::SYM_ADDED,
-                attr.into(),
-                installed.package.version.clone(),
-                "--force".into(),
-            ));
+            changes.push(Change {
+                sym: ui::SYM_ADDED,
+                attr: attr.into(),
+                version: installed.package.version.clone(),
+                detail: "--force".into(),
+                outputs: Vec::new(),
+            });
         }
     } else {
         lock.packages.insert(
@@ -230,12 +233,13 @@ fn insert_package(
                 force,
             },
         );
-        changes.push((
-            ui::SYM_ADDED,
-            attr.into(),
-            package.version.clone(),
-            pkg_summary(package),
-        ));
+        changes.push(Change {
+            sym: ui::SYM_ADDED,
+            attr: attr.into(),
+            version: package.version.clone(),
+            detail: pkg_summary(package),
+            outputs: package.outputs().cloned().collect(),
+        });
     }
 }
 
@@ -273,7 +277,7 @@ fn run(
             .context("refreshing the catalog")
     };
 
-    let mut changes: Vec<(&'static str, String, String, String)> = Vec::new();
+    let mut changes: Vec<Change> = Vec::new();
     let mut record_applied: Option<BTreeSet<String>> = None;
     let mut lock = active
         .map(|n| state::read_lock(data, n))
@@ -305,7 +309,13 @@ fn run(
                     .with_context(|| format!("{name} is not installed"))?;
                 let version = pkg.version.clone();
                 if lock.packages.remove(attr).is_some() {
-                    changes.push((ui::SYM_REMOVED, attr.to_owned(), version, String::new()));
+                    changes.push(Change {
+                        sym: ui::SYM_REMOVED,
+                        attr: attr.to_owned(),
+                        version,
+                        detail: String::new(),
+                        outputs: Vec::new(),
+                    });
                 }
             }
             dry_run
@@ -321,12 +331,13 @@ fn run(
                     continue;
                 };
                 if &old.package != new {
-                    changes.push((
-                        ui::SYM_UPGRADED,
-                        attr.clone(),
-                        format!("{} → {}", old.package.version, new.version),
-                        String::new(),
-                    ));
+                    changes.push(Change {
+                        sym: ui::SYM_UPGRADED,
+                        attr: attr.clone(),
+                        version: format!("{} → {}", old.package.version, new.version),
+                        detail: String::new(),
+                        outputs: new.outputs().cloned().collect(),
+                    });
                     old.package = new.clone();
                 }
             }
@@ -437,15 +448,44 @@ fn run(
                 .unwrap_or(0)
                 .max(6)
                 + 2;
-            for (attr, installed) in &lock.packages {
-                let summary = pkg_summary(&installed.package);
-                ui.out.line(format_args!(
-                    "{}{}{}",
+            let rows: Vec<_> = lock
+                .packages
+                .iter()
+                .map(|(attr, installed)| {
+                    let size: u64 = installed
+                        .package
+                        .outputs()
+                        .filter_map(|p| kuiper_store::nar_size(lock.store(), p))
+                        .sum();
+                    (attr, installed, pkg_summary(&installed.package), size)
+                })
+                .collect();
+            let sum_w = rows
+                .iter()
+                .map(|(_, _, s, _)| s.chars().count())
+                .max()
+                .unwrap_or(0)
+                + 2;
+            for (attr, installed, summary, size) in &rows {
+                let size = if *size > 0 {
+                    ui::pad_left(&st.dim(&ui::bytes(*size)), 8)
+                } else {
+                    String::new()
+                };
+                let line = format!(
+                    "{}{}{}{size}",
                     pad(&st.bold(attr), name_w),
                     pad(&st.dim(&installed.package.version), ver_w),
-                    st.dim(&summary),
-                ));
+                    pad(&st.dim(summary), sum_w),
+                );
+                ui.out.line(line.trim_end());
             }
+            let count = ui::plural(lock.packages.len(), "package");
+            let footer = match lock.disk_size() {
+                0 => count,
+                disk => format!("{count} · {} on disk", ui::bytes(disk)),
+            };
+            ui.out.line(st.dim(&footer));
             return Ok(());
         }
         Command::Info { package, json } => {
@@ -505,22 +545,32 @@ fn run(
                 return Ok(());
             }
             let st = ui.out.style;
-            for n in gens.iter().rev() {
-                let count = state::read_lock(data, *n)?.packages.len();
-                let dot = if Some(*n) == active {
-                    st.green("●")
-                } else {
-                    " ".into()
+            let locks: BTreeMap<u64, state::Lock> = gens
+                .iter()
+                .map(|n| Ok((*n, state::read_lock(data, *n)?)))
+                .collect::<Result<_>>()?;
+            let num_w = gens.last().map_or(1, |n| n.to_string().len());
+            let empty = state::Lock::default();
+            for (n, lock) in locks.iter().rev() {
+                let current = Some(*n) == active;
+                let dot = if current { st.green("●") } else { " ".into() };
+                let label = format!("{n:>num_w$}");
+                let label = if current { st.bold(&label) } else { label };
+                // The first generation's diff is everything in it; after a gc,
+                // the oldest left has nothing to compare with.
+                let prev = locks.range(..*n).next_back().map(|(_, l)| l);
+                let diff = match prev {
+                    Some(prev) => lock.diff(prev, st),
+                    None if *n == 1 => lock.diff(&empty, st),
+                    None => String::new(),
                 };
-                let label = if Some(*n) == active {
-                    st.bold(&n.to_string())
-                } else {
-                    n.to_string()
-                };
-                ui.out.line(format_args!(
-                    "{dot} {label}  {}",
-                    st.dim(&ui::plural(count, "package"))
-                ));
+                let age = state::age(data, *n).unwrap_or_default();
+                let line = format!(
+                    "{dot} {label}  {}{}{diff}",
+                    pad(&st.dim(&age), 10),
+                    pad(&st.dim(&ui::plural(lock.packages.len(), "package")), 13),
+                );
+                ui.out.line(line.trim_end());
             }
             if active.is_none() {
                 ui.out.line("No active generation");
@@ -577,53 +627,43 @@ fn run(
         ui.done("Everything is up to date");
         return Ok(());
     }
-    let st = ui.out.style;
-    let name_w = changes
-        .iter()
-        .map(|(_, a, _, _)| a.len())
-        .max()
-        .unwrap_or(0)
-        .max(12)
-        + 2;
-    let ver_w = changes
-        .iter()
-        .map(|(_, _, v, _)| v.len())
-        .max()
-        .unwrap_or(0)
-        .max(6)
-        + 2;
     if dry_run {
-        ui.out.line(st.dim("Would apply:"));
+        // Sizes are a nicety here: offline, the list goes without them.
+        let plan = state::resolve(store, &lock.packages, fetcher, key, ui).ok();
+        changes::print(ui, &changes, plan.as_ref(), true);
+        return Ok(());
     }
-    for (symbol, attr, ver, detail) in &changes {
-        let colored = if *symbol == ui::SYM_REMOVED {
-            st.red(symbol)
-        } else if *symbol == ui::SYM_UPGRADED {
-            st.yellow(symbol)
-        } else {
-            st.green(symbol)
-        };
-        let detail = if detail.is_empty() {
-            String::new()
-        } else {
-            st.dim(detail)
-        };
-        ui.out.symbol(
-            &colored,
-            format_args!(
-                "{}{}{detail}",
-                pad(&st.bold(attr), name_w),
-                pad(&st.dim(ver), ver_w)
-            ),
-        );
+    let staged = state::stage(data, store, &lock.packages, fetcher, key, ui)?;
+    changes::download(ui, &changes, fetcher, &staged.store, &staged.plan)
+        .map_err(|e| interrupted(&e, active))?;
+    let fetched = staged.plan.file_size();
+    let n = state::publish(data, staged, lock.packages, ui)?;
+    if let Some(applied) = record_applied {
+        preinstall::write_applied(data, &applied)?;
     }
-    if !dry_run {
-        let n = state::publish(data, store, lock.packages, fetcher, key, ui)?;
-        if let Some(applied) = record_applied {
-            preinstall::write_applied(data, &applied)?;
-        }
-        let elapsed = started.elapsed().as_secs_f32();
-        ui.done(format_args!("Activated generation {n} ({elapsed:.1}s)"));
-    }
+    let elapsed = started.elapsed().as_secs_f32();
+    let took = if fetched > 0 {
+        format!("({} in {elapsed:.1}s)", ui::bytes(fetched))
+    } else {
+        format!("({elapsed:.1}s)")
+    };
+    let took = ui.out.style.dim(&took);
+    ui.done(format_args!("Activated generation {n} {took}"));
     Ok(())
+}
+
+/// A download that failed part way, said so that it's clear nothing
+/// changed and running again resumes it.
+fn interrupted(e: &anyhow::Error, active: Option<u64>) -> anyhow::Error {
+    let cause = Problem::from_error(e);
+    let unchanged = match active {
+        Some(n) => format!("Nothing changed. Generation {n} is still active."),
+        None => "Nothing changed.".to_owned(),
+    };
+    Problem::new("Could not download every package")
+        .reason(cause.headline)
+        .reasons(cause.reasons)
+        .reason(unchanged)
+        .reason("Finished downloads are kept, so running the command again resumes.")
+        .into()
 }

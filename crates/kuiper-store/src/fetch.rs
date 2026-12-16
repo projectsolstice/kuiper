@@ -41,14 +41,49 @@ pub fn store_dir() -> PathBuf {
         .map_or_else(|| STORE_DIR.into(), PathBuf::from)
 }
 
-/// Realise the roots and return every verified path in their closure.
-/// The caller holds the store directory lock while changing the store.
-pub fn install(
+/// One store path missing from the store, as its verified narinfo describes it.
+#[derive(Debug)]
+pub struct Download {
+    /// The store path, `/nix/store/<hash>-<name>`.
+    pub path: String,
+    /// Bytes to download (the compressed archive).
+    pub file_size: u64,
+    /// Bytes once unpacked.
+    pub nar_size: u64,
+    info: NarInfo,
+    text: String,
+}
+
+/// What realising some roots takes: their whole closure, and the part of
+/// it the store lacks.
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub closure: BTreeSet<String>,
+    pub downloads: Vec<Download>,
+}
+
+impl Plan {
+    /// Bytes to download.
+    pub fn file_size(&self) -> u64 {
+        self.downloads.iter().map(|d| d.file_size).sum()
+    }
+
+    /// Bytes once unpacked.
+    pub fn nar_size(&self) -> u64 {
+        self.downloads.iter().map(|d| d.nar_size).sum()
+    }
+}
+
+/// Walk the roots' closure through verified narinfos (the kept copy when
+/// there is one, else the cache's) and list the paths the store lacks.
+/// Changes nothing, so a dry run can call it on a store that doesn't
+/// exist yet.
+pub fn resolve(
     fetcher: &impl Fetcher,
     key: &VerifyingKey,
     store: &Path,
     roots: impl IntoIterator<Item = String>,
-) -> Result<BTreeSet<String>> {
+) -> Result<Plan> {
     let mut wave = Vec::new();
     let mut seen = BTreeSet::new();
     for path in roots {
@@ -86,27 +121,72 @@ pub fn install(
             }
             match store.join(store_name(&info.path)?).symlink_metadata() {
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => archives.push((info, text)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => archives.push(Download {
+                    path: info.path.clone(),
+                    file_size: info.file_size,
+                    nar_size: info.nar_size,
+                    info,
+                    text,
+                }),
                 Err(e) => return Err(e.into()),
             }
         }
     }
+    Ok(Plan {
+        closure: seen,
+        downloads: archives,
+    })
+}
 
-    if !archives.is_empty() {
-        use std::io::Write;
-        fs::create_dir_all(&managed)?;
-        parallel(&archives, |(info, text)| {
-            let url = format!("{CACHE}/{}", info.url);
-            let mut metadata = tempfile::NamedTempFile::new_in(&managed)?;
-            metadata.write_all(text.as_bytes())?;
-            nar::realise(store, info, fetcher.get(&url)?)?;
-            metadata
-                .persist(managed.join(store_name(&info.path)?))
-                .map_err(|e| e.error)?;
-            Ok(())
-        })?;
+/// Download and unpack every path in `plan.downloads`, eight at a time.
+/// `progress(i, n)` hears of `n` more archive bytes for download `i`, from
+/// whichever worker thread read them. A path is kept as soon as it is
+/// complete, so a failed run loses only the paths still in flight. The
+/// caller holds the store directory lock.
+pub fn realise(
+    fetcher: &impl Fetcher,
+    store: &Path,
+    plan: &Plan,
+    progress: &(dyn Fn(usize, u64) + Sync),
+) -> Result<()> {
+    use std::io::Write;
+    if plan.downloads.is_empty() {
+        return Ok(());
     }
-    Ok(seen)
+    let managed = store.join(crate::gc::MANAGED);
+    fs::create_dir_all(&managed)?;
+    let jobs: Vec<_> = plan.downloads.iter().enumerate().collect();
+    parallel(&jobs, |(i, d)| {
+        let url = format!("{CACHE}/{}", d.info.url);
+        let mut metadata = tempfile::NamedTempFile::new_in(&managed)?;
+        metadata.write_all(d.text.as_bytes())?;
+        let archive = Counted {
+            inner: fetcher.get(&url)?,
+            report: |n| progress(*i, n),
+        };
+        nar::realise(store, &d.info, archive)?;
+        metadata
+            .persist(managed.join(store_name(&d.info.path)?))
+            .map_err(|e| e.error)?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// A reader that reports how many bytes pass through it.
+struct Counted<R, F> {
+    inner: R,
+    report: F,
+}
+
+impl<R: Read, F: Fn(u64)> Read for Counted<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            (self.report)(n as u64);
+        }
+        Ok(n)
+    }
 }
 
 fn parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {

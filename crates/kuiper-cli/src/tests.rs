@@ -480,3 +480,137 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
     assert!(state::read_lock(&data, 4)?.packages.contains_key("alpha"));
     Ok(())
 }
+
+#[test]
+fn add_lists_download_sizes_and_summarises_listings() -> Result<()> {
+    use Node::{Directory as Dir, File as Text};
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let data = tmp.path().join("state");
+    fs::create_dir(&store)?;
+    fs::create_dir(&data)?;
+    let key = SigningKey::from_bytes(&[5; 32]);
+    let verified = key.verifying_key();
+    let mut cache = Cache::default();
+    cache.insert(
+        &key,
+        OUT,
+        &[DEP, OUT],
+        Dir(&[("share", Dir(&[("a", Text("one"))]))]),
+    )?;
+    cache.insert(&key, DEP, &[], Dir(&[]))?;
+    let catalog = Catalog(BTreeMap::from([(
+        "kuipertest".into(),
+        Package {
+            version: "1".into(),
+            description: "A fixture".into(),
+            main_program: Some("fixture".into()),
+            bin: vec![],
+            paths: vec![OUT.into()],
+            dev: None,
+        },
+    )]));
+    catalog.save(&data.join("catalog.json.zst"))?;
+    let add = |dry_run| Command::Add {
+        package: vec!["fixture".into()],
+        dry_run,
+        force: false,
+    };
+
+    // A dry run says what it would download, and changes nothing.
+    let (out, err) = (ui::SharedBuf::default(), ui::SharedBuf::default());
+    let mut ui = Ui::plain(out.clone(), err.clone());
+    run(add(true), &data, &store, &cache, &verified, &mut ui)?;
+    let text = out.text();
+    assert!(text.starts_with("  Would apply:\n"), "{text}");
+    assert!(text.contains("  + kuipertest"), "{text}");
+    assert!(text.contains("· 1 dependency"), "{text}");
+    assert!(text.contains("Would download"), "{text}");
+    assert!(text.contains("on disk"), "{text}");
+    assert!(!data.join("generations").exists());
+
+    // Without a terminal the download is one line, then the settled list.
+    let (out, err) = (ui::SharedBuf::default(), ui::SharedBuf::default());
+    let mut ui = Ui::plain(out.clone(), err.clone());
+    run(add(false), &data, &store, &cache, &verified, &mut ui)?;
+    assert!(
+        err.text().contains("↓ Downloading 2 paths"),
+        "{}",
+        err.text()
+    );
+    let text = out.text();
+    assert!(text.contains("  + kuipertest"), "{text}");
+    assert!(text.contains("· 1 dependency"), "{text}");
+    assert!(text.contains(" B\n"), "{text}");
+    assert!(text.contains("✓ Activated generation 1 ("), "{text}");
+
+    // Nothing left to download: no download line, and no size on the row.
+    let (out, err) = (ui::SharedBuf::default(), ui::SharedBuf::default());
+    let mut ui = Ui::plain(out.clone(), err.clone());
+    run(add(false), &data, &store, &cache, &verified, &mut ui)?;
+    assert!(out.text().contains("Everything is up to date"));
+    assert!(!err.text().contains("Downloading"));
+
+    // `list` and `generations` summarise from the kept narinfos.
+    let (out, err) = (ui::SharedBuf::default(), ui::SharedBuf::default());
+    let mut ui = Ui::plain(out.clone(), err);
+    run(
+        Command::List { json: false },
+        &data,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
+    let text = out.text();
+    assert!(text.contains("kuipertest"), "{text}");
+    assert!(text.contains("1 package · "), "{text}");
+    assert!(text.contains(" on disk"), "{text}");
+    let (out, err) = (ui::SharedBuf::default(), ui::SharedBuf::default());
+    let mut ui = Ui::plain(out.clone(), err);
+    run(
+        Command::Generations { json: false },
+        &data,
+        &store,
+        &cache,
+        &verified,
+        &mut ui,
+    )?;
+    let text = out.text();
+    assert!(text.contains("● 1  "), "{text}");
+    assert!(text.contains("1 package"), "{text}");
+    assert!(text.contains("+ kuipertest"), "{text}");
+
+    // `remove` then `gc` reports one summary row and what it freed.
+    let mut freed = false;
+    for command in [
+        Command::Remove {
+            package: vec!["fixture".into()],
+            dry_run: false,
+        },
+        Command::Gc {
+            keep: 1,
+            dry_run: false,
+        },
+        Command::Rollback {
+            generation: Some(2),
+        },
+        Command::Gc {
+            keep: 1,
+            dry_run: false,
+        },
+    ] {
+        let (out, err) = (ui::SharedBuf::default(), ui::SharedBuf::default());
+        let mut ui = Ui::plain(out.clone(), err);
+        run(command, &data, &store, &cache, &verified, &mut ui)?;
+        if out.text().contains("Freed") {
+            freed = true;
+            let text = out.text();
+            assert!(text.contains("- generation 1"), "{text}");
+            assert!(text.contains("- 2 store paths"), "{text}");
+            assert!(text.contains("✓ Freed "), "{text}");
+        }
+    }
+    assert!(freed, "gc never reported what it freed");
+    Ok(())
+}
