@@ -3,6 +3,7 @@ mod notify;
 mod preinstall;
 mod profile;
 mod state;
+mod taps;
 mod ui;
 
 #[cfg(test)]
@@ -11,15 +12,17 @@ mod tests;
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use kuiper_store::StoreLock;
-use kuiper_store::catalog::{Catalog, DEFAULT_URL, Package};
-use kuiper_store::fetch::{self, Fetcher, cache_key, http_agent};
-use state::Installed;
+use kuiper_store::catalog::{Catalog, Package};
+use kuiper_store::fetch::{BinaryCache, Fetcher, http_agent};
+use kuiper_store::tap::TapManifest;
+use state::{Installed, TapOrigin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
+use taps::ResolvedPackage;
 use ui::{Problem, Ui, pad};
 
 #[derive(Parser)]
@@ -171,6 +174,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Manage custom TOML package taps
+    Tap {
+        #[command(subcommand)]
+        action: TapCommand,
+    },
     /// List profile generations
     #[command(aliases = ["history", "gen"])]
     Generations {
@@ -204,6 +212,37 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum TapCommand {
+    /// Add a tap (<owner>/<repo>[@<ref>] or URL to tap.toml)
+    Add {
+        /// GitHub owner/repo[@ref] or direct URL to tap.toml
+        spec: String,
+        /// Custom local name for this tap
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+    },
+    /// Remove a configured tap
+    #[command(alias = "rm")]
+    Remove {
+        /// Name of the tap to remove
+        name: String,
+    },
+    /// List configured taps
+    #[command(alias = "ls")]
+    List {
+        /// Output JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Refresh tap manifests
+    #[command(alias = "refresh")]
+    Update {
+        /// Specific tap to refresh (defaults to all configured taps)
+        name: Option<String>,
+    },
+}
+
 fn main() -> ExitCode {
     let mut ui = Ui::new();
     let cli = match Cli::try_parse() {
@@ -225,7 +264,7 @@ fn main() -> ExitCode {
             &config,
             &store,
             &http_agent(),
-            &cache_key(),
+            &BinaryCache::nixos(),
             &mut ui,
             &mut notify_session,
         )
@@ -263,21 +302,47 @@ fn parse_error(ui: &mut Ui, e: clap::Error) -> ExitCode {
     }
 }
 
-fn resolve_with_hint<'a>(catalog: &'a Catalog, name: &str) -> Result<(&'a str, &'a Package)> {
-    match catalog.resolve(name) {
-        Ok(found) => Ok(found),
-        Err(err) => {
-            let mut problem = Problem::new(err.to_string());
-            if let Some(hint) = catalog.suggest(name) {
-                problem = problem.fix(
-                    format!("Did you mean {hint}?"),
-                    format!("kuiper add {hint}"),
-                );
+fn resolve_package(
+    catalog: Option<&Catalog>,
+    taps: &BTreeMap<String, TapManifest>,
+    name: &str,
+) -> Result<ResolvedPackage> {
+    if name.contains('/') {
+        return taps::resolve(taps, name)?
+            .ok_or_else(|| Problem::new(format!("no package matches {name:?}")).into());
+    }
+    if let Some(catalog) = catalog {
+        match catalog.resolve(name) {
+            Ok((attr, pkg)) => {
+                return Ok(ResolvedPackage {
+                    key: attr.to_owned(),
+                    package: pkg.clone(),
+                    tap: None,
+                });
             }
-            problem = problem.fix("Browse matching packages:", format!("kuiper search {name}"));
-            Err(problem.into())
+            Err(kuiper_store::Error::NotFound(msg)) => {
+                if let Some(resolved) = taps::resolve(taps, name)? {
+                    return Ok(resolved);
+                }
+                let mut problem = Problem::new(msg);
+                if let Some(hint) = catalog.suggest(name) {
+                    problem = problem.fix(
+                        format!("Did you mean {hint}?"),
+                        format!("kuiper add {hint}"),
+                    );
+                }
+                problem = problem.fix("Browse matching packages:", format!("kuiper search {name}"));
+                return Err(problem.into());
+            }
+            Err(err) => {
+                let problem = Problem::new(err.to_string())
+                    .fix("Browse matching packages:", format!("kuiper search {name}"));
+                return Err(problem.into());
+            }
         }
     }
+    taps::resolve(taps, name)?
+        .ok_or_else(|| Problem::new(format!("no package matches {name:?}")).into())
 }
 
 fn pkg_summary(package: &Package) -> String {
@@ -306,6 +371,7 @@ fn insert_package(
     attr: &str,
     package: &Package,
     force: bool,
+    tap: Option<TapOrigin>,
 ) {
     if let Some(installed) = lock.packages.get_mut(attr) {
         if force && !installed.force {
@@ -323,6 +389,7 @@ fn insert_package(
             Installed {
                 package: package.clone(),
                 force,
+                tap,
             },
         );
         changes.push((
@@ -410,38 +477,46 @@ fn run_ephemeral(
     command: Vec<String>,
     interactive_shell: bool,
     data: &Path,
+    config: &Path,
     store: &Path,
     fetcher: &impl Fetcher,
-    key: &ed25519_dalek::VerifyingKey,
+    default_cache: &BinaryCache,
     ui: &mut Ui,
 ) -> Result<ExitCode> {
-    let catalog = {
+    let (catalog_url, cache) = state::resolve_sources(config, default_cache)?;
+    let needs_catalog = packages.iter().any(|p| !p.contains('/'));
+    let (catalog, loaded_taps) = {
         let _guard = state::directory_lock(data, true)?;
-        let cached = data.join("catalog.json.zst");
-        match Catalog::load(&cached) {
-            Ok(catalog) => catalog,
-            Err(kuiper_store::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                let url =
-                    std::env::var("KUIPER_CATALOG_URL").unwrap_or_else(|_| DEFAULT_URL.into());
-                Catalog::refresh(fetcher, &url, Some(cached.as_path()))
-                    .context("refreshing the catalog")?
-            }
-            Err(e) => return Err(e).context("loading the catalog"),
-        }
+        let catalog = if needs_catalog {
+            let cached = data.join("catalog.json.zst");
+            Some(match Catalog::load(&cached) {
+                Ok(catalog) => catalog,
+                Err(kuiper_store::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Catalog::refresh(fetcher, &catalog_url, Some(cached.as_path()))
+                        .context("refreshing the catalog")?
+                }
+                Err(e) => return Err(e).context("loading the catalog"),
+            })
+        } else {
+            None
+        };
+        let loaded_taps = taps::load_all(data, config, fetcher, false, true)?;
+        (catalog, loaded_taps)
     };
 
     let mut ephemeral = BTreeMap::new();
     let mut first_pkg: Option<Package> = None;
     for name in &packages {
-        let (attr, pkg) = resolve_with_hint(&catalog, name)?;
+        let resolved = resolve_package(catalog.as_ref(), &loaded_taps, name)?;
         if first_pkg.is_none() {
-            first_pkg = Some(pkg.clone());
+            first_pkg = Some(resolved.package.clone());
         }
         ephemeral.insert(
-            attr.to_owned(),
+            resolved.key,
             Installed {
-                package: pkg.clone(),
+                package: resolved.package,
                 force: true,
+                tap: resolved.tap,
             },
         );
     }
@@ -470,14 +545,11 @@ fn run_ephemeral(
         return Err(problem.into());
     };
 
-    let roots = ephemeral
-        .values()
-        .flat_map(|p| p.package.outputs().cloned());
     ui.err.fetched("Fetching ephemeral package closure", "");
     let (store, _ephemeral_root) = {
         let store_lock = StoreLock::acquire(store)?;
         let store = store.canonicalize()?;
-        let closure = fetch::install_locked(fetcher, key, &store, roots, &store_lock)?;
+        let closure = state::realise_locked(fetcher, &cache, &store, &ephemeral, &store_lock)?;
         let root = state::EphemeralRoot::register(&store, &closure, &store_lock)?;
         (store, root)
     };
@@ -524,6 +596,18 @@ fn run_ephemeral(
             prepend_env_path("CPATH", &tmp.path().join("include"), None),
         )
         .env(
+            "CMAKE_PREFIX_PATH",
+            prepend_env_path("CMAKE_PREFIX_PATH", tmp.path(), None),
+        )
+        .env(
+            "VK_ADD_LAYER_PATH",
+            prepend_env_path(
+                "VK_ADD_LAYER_PATH",
+                &tmp.path().join("share/vulkan/explicit_layer.d"),
+                None,
+            ),
+        )
+        .env(
             "XDG_DATA_DIRS",
             prepend_env_path(
                 "XDG_DATA_DIRS",
@@ -548,15 +632,24 @@ fn ensure_manifest_in_sync(
     manifest_file: &Path,
     installed: &BTreeMap<String, Installed>,
     catalog: Option<&Catalog>,
+    loaded_taps: Option<&BTreeMap<String, TapManifest>>,
 ) -> Result<()> {
     if !manifest_file.exists() {
         return Ok(());
     }
     let manifest = state::read_manifest(manifest_file)?;
     let resolve_name = |name: &str| -> String {
-        catalog
-            .and_then(|cat| cat.resolve(name).ok().map(|(attr, _)| attr.to_owned()))
-            .unwrap_or_else(|| name.to_owned())
+        if let Some(cat) = catalog
+            && let Ok((attr, _)) = cat.resolve(name)
+        {
+            return attr.to_owned();
+        }
+        if let Some(taps) = loaded_taps
+            && let Ok(Some(resolved)) = taps::resolve(taps, name)
+        {
+            return resolved.key;
+        }
+        name.to_owned()
     };
     let manifest_pkgs: BTreeSet<String> = manifest
         .packages
@@ -614,7 +707,7 @@ fn run(
     config: &Path,
     store: &Path,
     fetcher: &impl Fetcher,
-    key: &ed25519_dalek::VerifyingKey,
+    cache: &BinaryCache,
     ui: &mut Ui,
 ) -> Result<ExitCode> {
     run_with_notifier(
@@ -623,7 +716,7 @@ fn run(
         config,
         store,
         fetcher,
-        key,
+        cache,
         ui,
         &mut |_, _| {},
     )
@@ -636,20 +729,41 @@ fn run_with_notifier(
     config: &Path,
     store: &Path,
     fetcher: &impl Fetcher,
-    key: &ed25519_dalek::VerifyingKey,
+    default_cache: &BinaryCache,
     ui: &mut Ui,
     on_notify: &mut dyn FnMut(&notify::Message, &mut Ui),
 ) -> Result<ExitCode> {
     match command {
         Command::Run { package, command } => {
-            return run_ephemeral(package, command, false, data, store, fetcher, key, ui);
+            return run_ephemeral(
+                package,
+                command,
+                false,
+                data,
+                config,
+                store,
+                fetcher,
+                default_cache,
+                ui,
+            );
         }
         Command::Shell { package } => {
-            return run_ephemeral(package, Vec::new(), true, data, store, fetcher, key, ui);
+            return run_ephemeral(
+                package,
+                Vec::new(),
+                true,
+                data,
+                config,
+                store,
+                fetcher,
+                default_cache,
+                ui,
+            );
         }
         _ => {}
     }
 
+    let (catalog_url, cache) = state::resolve_sources(config, default_cache)?;
     let started = Instant::now();
     let write = matches!(
         command,
@@ -663,6 +777,7 @@ fn run_with_notifier(
             | Command::Unpin { .. }
             | Command::Search { .. }
             | Command::Info { .. }
+            | Command::Tap { .. }
     );
     let _guard = state::directory_lock(data, write)?;
     let active = state::current(data)?;
@@ -676,8 +791,7 @@ fn run_with_notifier(
                 Err(e) => return Err(e).context("loading the catalog"),
             }
         }
-        let url = std::env::var("KUIPER_CATALOG_URL").unwrap_or_else(|_| DEFAULT_URL.into());
-        Catalog::refresh(fetcher, &url, save.then_some(cached.as_path()))
+        Catalog::refresh(fetcher, &catalog_url, save.then_some(cached.as_path()))
             .context("refreshing the catalog")
     };
 
@@ -699,11 +813,29 @@ fn run_with_notifier(
             pin,
             note,
         } => {
-            let catalog = load(false, !dry_run)?;
-            ensure_manifest_in_sync(&manifest_file, &lock.packages, Some(&catalog))?;
+            let needs_catalog = package.iter().any(|p| !p.contains('/'));
+            let catalog = if needs_catalog {
+                Some(load(false, !dry_run)?)
+            } else {
+                None
+            };
+            let loaded_taps = taps::load_all(data, config, fetcher, false, !dry_run)?;
+            ensure_manifest_in_sync(
+                &manifest_file,
+                &lock.packages,
+                catalog.as_ref(),
+                Some(&loaded_taps),
+            )?;
             for name in package {
-                let (attr, package) = resolve_with_hint(&catalog, &name)?;
-                insert_package(&mut lock, &mut changes, attr, package, force);
+                let resolved = resolve_package(catalog.as_ref(), &loaded_taps, &name)?;
+                insert_package(
+                    &mut lock,
+                    &mut changes,
+                    &resolved.key,
+                    &resolved.package,
+                    force,
+                    resolved.tap,
+                );
             }
             update_manifest = true;
             publish_pin = pin_spec(pin, note);
@@ -721,14 +853,36 @@ fn run_with_notifier(
                     .map(|(attr, p)| (attr.clone(), p.package.clone()))
                     .collect(),
             );
-            ensure_manifest_in_sync(&manifest_file, &lock.packages, Some(&installed))?;
+            ensure_manifest_in_sync(&manifest_file, &lock.packages, Some(&installed), None)?;
             for name in package {
-                let (attr, pkg) = installed
-                    .resolve(&name)
-                    .with_context(|| format!("{name} is not installed"))?;
-                let version = pkg.version.clone();
-                if lock.packages.remove(attr).is_some() {
-                    changes.push((ui::SYM_REMOVED, attr.to_owned(), version, String::new()));
+                let (attr, version) = match installed.resolve(&name) {
+                    Ok((attr, pkg)) => (attr.to_owned(), pkg.version.clone()),
+                    Err(_) => {
+                        let suffix = format!("/{name}");
+                        let tap_matches: Vec<_> = lock
+                            .packages
+                            .iter()
+                            .filter(|(k, _)| k.ends_with(&suffix))
+                            .collect();
+                        if let [(k, v)] = tap_matches.as_slice() {
+                            ((*k).clone(), v.package.version.clone())
+                        } else if tap_matches.len() > 1 {
+                            let names: Vec<_> =
+                                tap_matches.iter().map(|(k, _)| k.as_str()).collect();
+                            let problem =
+                                Problem::new(format!("{name} is ambiguous: {}", names.join(", ")))
+                                    .fix(
+                                        "Specify the tap explicitly:",
+                                        format!("kuiper remove {}", names[0]),
+                                    );
+                            return Err(problem.into());
+                        } else {
+                            return Err(anyhow::anyhow!("{name} is not installed"));
+                        }
+                    }
+                };
+                if lock.packages.remove(&attr).is_some() {
+                    changes.push((ui::SYM_REMOVED, attr, version, String::new()));
                 }
             }
             update_manifest = true;
@@ -738,7 +892,36 @@ fn run_with_notifier(
         Command::Upgrade { dry_run, pin, note } => {
             ui.step("Refreshing the catalog");
             let catalog = load(true, !dry_run)?;
+            let loaded_taps = taps::load_all(data, config, fetcher, true, !dry_run)?;
             for (attr, old) in &mut lock.packages {
+                if let Some(origin) = &old.tap {
+                    let Some(new_spec) = loaded_taps
+                        .get(&origin.tap)
+                        .and_then(|m| m.packages.get(&origin.name))
+                    else {
+                        ui.warn(format_args!(
+                            "{attr} is absent from tap {}. Keeping the installed version.",
+                            origin.tap
+                        ));
+                        continue;
+                    };
+                    let new_pkg = new_spec.to_catalog_package(&origin.tap, &origin.name)?;
+                    if old.package != new_pkg || &origin.spec != new_spec {
+                        changes.push((
+                            ui::SYM_UPGRADED,
+                            attr.clone(),
+                            format!("{} → {}", old.package.version, new_pkg.version),
+                            String::new(),
+                        ));
+                        old.package = new_pkg;
+                        old.tap = Some(TapOrigin {
+                            tap: origin.tap.clone(),
+                            name: origin.name.clone(),
+                            spec: new_spec.clone(),
+                        });
+                    }
+                    continue;
+                }
                 let Some(new) = catalog.0.get(attr) else {
                     ui.warn(format_args!(
                         "{attr} is absent from the catalog. Keeping the installed version."
@@ -783,72 +966,86 @@ fn run_with_notifier(
                 .collect();
 
             if !all_names.is_empty() {
+                let needs_catalog = all_names.iter().any(|p| !p.contains('/'));
                 let had_cache = cached.exists();
-                let mut catalog = if refresh {
+                let mut catalog = if !needs_catalog {
+                    None
+                } else if refresh {
                     ui.step("Refreshing the catalog");
-                    load(true, !dry_run)?
+                    Some(load(true, !dry_run)?)
                 } else {
-                    load(false, !dry_run)?
+                    Some(load(false, !dry_run)?)
                 };
+                let mut loaded_taps = taps::load_all(data, config, fetcher, refresh, !dry_run)?;
                 if !refresh
-                    && had_cache
-                    && all_names.iter().any(|name| catalog.resolve(name).is_err())
+                    && all_names
+                        .iter()
+                        .any(|name| resolve_package(catalog.as_ref(), &loaded_taps, name).is_err())
                 {
-                    ui.step("Refreshing the catalog");
-                    catalog = load(true, !dry_run)?;
+                    if needs_catalog && had_cache {
+                        ui.step("Refreshing the catalog");
+                        catalog = Some(load(true, !dry_run)?);
+                    }
+                    loaded_taps = taps::load_all(data, config, fetcher, true, !dry_run)?;
                 }
                 let mut forced_attrs = BTreeSet::new();
                 for name in &forced_names {
-                    let (attr, _) = resolve_with_hint(&catalog, name)?;
-                    forced_attrs.insert(attr.to_owned());
+                    let resolved = resolve_package(catalog.as_ref(), &loaded_taps, name)?;
+                    forced_attrs.insert(resolved.key);
                 }
                 for name in &all_names {
-                    let (attr, pkg) = resolve_with_hint(&catalog, name)?;
-                    let force = forced_attrs.contains(attr);
-                    if let Some(old) = lock.packages.get(attr) {
-                        if refresh && &old.package != pkg {
+                    let resolved = resolve_package(catalog.as_ref(), &loaded_taps, name)?;
+                    let attr = resolved.key;
+                    let pkg = resolved.package;
+                    let tap = resolved.tap;
+                    let force = forced_attrs.contains(&attr);
+                    if let Some(old) = lock.packages.get(&attr) {
+                        if refresh && (old.package != pkg || old.tap != tap) {
                             changes.push((
                                 ui::SYM_UPGRADED,
-                                attr.to_owned(),
+                                attr.clone(),
                                 format!("{} → {}", old.package.version, pkg.version),
                                 String::new(),
                             ));
                             desired.insert(
-                                attr.to_owned(),
+                                attr,
                                 Installed {
-                                    package: pkg.clone(),
+                                    package: pkg,
                                     force,
+                                    tap,
                                 },
                             );
                         } else {
                             if old.force != force {
                                 changes.push((
                                     ui::SYM_UPGRADED,
-                                    attr.to_owned(),
+                                    attr.clone(),
                                     old.package.version.clone(),
                                     if force { "--force" } else { "no --force" }.into(),
                                 ));
                             }
                             desired.insert(
-                                attr.to_owned(),
+                                attr,
                                 Installed {
                                     package: old.package.clone(),
                                     force,
+                                    tap: old.tap.clone(),
                                 },
                             );
                         }
                     } else {
                         changes.push((
                             ui::SYM_ADDED,
-                            attr.to_owned(),
+                            attr.clone(),
                             pkg.version.clone(),
-                            pkg_summary(pkg),
+                            pkg_summary(&pkg),
                         ));
                         desired.insert(
-                            attr.to_owned(),
+                            attr,
                             Installed {
-                                package: pkg.clone(),
+                                package: pkg,
                                 force,
+                                tap,
                             },
                         );
                     }
@@ -1024,7 +1221,12 @@ fn run_with_notifier(
         }
         Command::Search { query, json } => {
             let catalog = load(false, true)?;
-            let matches: Vec<_> = catalog.search(&query).collect();
+            let loaded_taps = taps::load_all(data, config, fetcher, false, true)?;
+            let mut matches: Vec<(String, Package)> = catalog
+                .search(&query)
+                .map(|(a, p)| (a.clone(), p.clone()))
+                .collect();
+            matches.extend(taps::search(&loaded_taps, &query)?);
             if json {
                 let items: Vec<_> = matches
                     .iter()
@@ -1035,7 +1237,7 @@ fn run_with_notifier(
                             "description": p.description,
                             "bin": p.bin,
                             "dev": p.dev.is_some(),
-                            "installed": lock.packages.contains_key(*attr),
+                            "installed": lock.packages.contains_key(attr),
                         })
                     })
                     .collect();
@@ -1059,16 +1261,20 @@ fn run_with_notifier(
                 .clamp(6, 16)
                 + 2;
             for (attr, package) in &matches {
-                let dot = if lock.packages.contains_key(*attr) {
+                let dot = if lock.packages.contains_key(attr) {
                     st.green("●")
                 } else {
                     " ".into()
                 };
-                let tag = match (!package.bin.is_empty(), package.dev.is_some()) {
-                    (true, true) => st.cyan("bin+dev"),
-                    (false, true) => st.cyan("dev    "),
-                    (true, false) => st.dim("bin    "),
-                    (false, false) => st.dim("lib    "),
+                let tag = if attr.contains('/') {
+                    st.cyan("tap    ")
+                } else {
+                    match (!package.bin.is_empty(), package.dev.is_some()) {
+                        (true, true) => st.cyan("bin+dev"),
+                        (false, true) => st.cyan("dev    "),
+                        (true, false) => st.dim("bin    "),
+                        (false, false) => st.dim("lib    "),
+                    }
                 };
                 ui.out.line(format_args!(
                     "{dot} {}{} {tag}  {}",
@@ -1121,13 +1327,20 @@ fn run_with_notifier(
             return Ok(ExitCode::SUCCESS);
         }
         Command::Info { package, json } => {
-            let catalog = load(false, true)?;
-            let (attr, package) = resolve_with_hint(&catalog, &package)?;
-            let installed = lock.packages.contains_key(attr);
+            let catalog = if package.contains('/') {
+                None
+            } else {
+                Some(load(false, true)?)
+            };
+            let loaded_taps = taps::load_all(data, config, fetcher, false, true)?;
+            let resolved = resolve_package(catalog.as_ref(), &loaded_taps, &package)?;
+            let (attr, package, tap) = (resolved.key, resolved.package, resolved.tap);
+            let installed = lock.packages.contains_key(&attr);
             if json {
                 let value = serde_json::json!({
                     "attr": attr,
                     "installed": installed,
+                    "source": tap.as_ref().map(|t| t.tap.as_str()).unwrap_or("nixpkgs"),
                     "package": package,
                 });
                 ui.out
@@ -1137,7 +1350,7 @@ fn run_with_notifier(
             let st = ui.out.style;
             ui.out.line(format_args!(
                 "{} {}",
-                st.bold(attr),
+                st.bold(&attr),
                 st.dim(&package.version)
             ));
             if !package.description.is_empty() {
@@ -1146,12 +1359,135 @@ fn run_with_notifier(
             ui.out.blank();
             ui.out
                 .row("Status", if installed { "installed" } else { "available" });
+            if let Some(origin) = &tap {
+                ui.out.row("Source", &format!("tap:{}", origin.tap));
+                ui.out.row("URL", &origin.spec.url);
+            }
             if !package.bin.is_empty() {
                 ui.out.row("Binaries", &package.bin.join(", "));
             }
             ui.out.row("Outputs", &package.paths.join(", "));
             if let Some(dev) = &package.dev {
                 ui.out.row("Dev output", dev);
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Tap { action } => {
+            match action {
+                TapCommand::Add { spec, name } => {
+                    let (tap_name, url) = taps::parse_spec(&spec, name.as_deref())?;
+                    let mut cfg = taps::read_config(config)?;
+                    if let Some(existing) = cfg.taps.get(&tap_name) {
+                        let problem = Problem::new(format!(
+                            "Tap {tap_name:?} is already configured ({})",
+                            existing.url
+                        ))
+                        .fix(
+                            "Refresh it instead:",
+                            format!("kuiper tap update {tap_name}"),
+                        )
+                        .fix(
+                            "Or register under a different name:",
+                            format!("kuiper tap add {spec} --name <name>"),
+                        );
+                        return Err(problem.into());
+                    }
+                    ui.step(format_args!("Fetching tap {tap_name}"));
+                    let manifest = TapManifest::refresh(fetcher, &url, None)
+                        .with_context(|| format!("fetching tap {tap_name} from {url}"))?;
+                    cfg.taps.insert(tap_name.clone(), taps::TapEntry { url });
+                    taps::write_config(config, &cfg)?;
+                    let cached = taps::cache_path(data, &tap_name);
+                    TapManifest::save_raw(&cached, &manifest)?;
+                    ui.done(format_args!(
+                        "Added tap {tap_name} ({})",
+                        ui::plural(manifest.packages.len(), "package")
+                    ));
+                }
+                TapCommand::Remove { name } => {
+                    let mut cfg = taps::read_config(config)?;
+                    if cfg.taps.remove(&name).is_none() {
+                        let problem = Problem::new(format!("Tap {name:?} is not configured"))
+                            .fix("List configured taps:", "kuiper tap list");
+                        return Err(problem.into());
+                    }
+                    taps::write_config(config, &cfg)?;
+                    let cached = taps::cache_path(data, &name);
+                    if cached.exists() {
+                        let _ = std::fs::remove_file(&cached);
+                    }
+                    ui.done(format_args!("Removed tap {name}"));
+                }
+                TapCommand::List { json } => {
+                    let cfg = taps::read_config(config)?;
+                    if json {
+                        let items: Vec<_> = cfg
+                            .taps
+                            .iter()
+                            .map(|(name, entry)| {
+                                let count = TapManifest::load(&taps::cache_path(data, name))
+                                    .map(|m| m.packages.len())
+                                    .ok();
+                                serde_json::json!({
+                                    "name": name,
+                                    "url": entry.url,
+                                    "packages": count,
+                                })
+                            })
+                            .collect();
+                        ui.out
+                            .raw(format!("{}\n", serde_json::to_string_pretty(&items)?));
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    if cfg.taps.is_empty() {
+                        ui.out.line("No taps configured");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    let st = ui.out.style;
+                    let name_w = cfg.taps.keys().map(String::len).max().unwrap_or(0).max(12) + 2;
+                    for (name, entry) in &cfg.taps {
+                        let count = TapManifest::load(&taps::cache_path(data, name))
+                            .map(|m| ui::plural(m.packages.len(), "package"))
+                            .unwrap_or_else(|_| "not cached".into());
+                        ui.out.line(format_args!(
+                            "{}{}  {}",
+                            pad(&st.bold(name), name_w),
+                            st.dim(&count),
+                            st.dim(&entry.url)
+                        ));
+                    }
+                }
+                TapCommand::Update { name } => {
+                    let cfg = taps::read_config(config)?;
+                    if cfg.taps.is_empty() {
+                        ui.done("No taps configured");
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    let targets: Vec<(&String, &taps::TapEntry)> = match name.as_deref() {
+                        Some(target) => {
+                            let Some((k, v)) = cfg.taps.get_key_value(target) else {
+                                let problem =
+                                    Problem::new(format!("Tap {target:?} is not configured"))
+                                        .fix("List configured taps:", "kuiper tap list");
+                                return Err(problem.into());
+                            };
+                            vec![(k, v)]
+                        }
+                        None => cfg.taps.iter().collect(),
+                    };
+                    for (tap_name, entry) in &targets {
+                        ui.step(format_args!("Refreshing tap {tap_name}"));
+                        let cached = taps::cache_path(data, tap_name);
+                        let manifest = TapManifest::refresh(fetcher, &entry.url, Some(&cached))
+                            .with_context(|| {
+                                format!("refreshing tap {tap_name} from {}", entry.url)
+                            })?;
+                        ui.done(format_args!(
+                            "Updated tap {tap_name} ({})",
+                            ui::plural(manifest.packages.len(), "package")
+                        ));
+                    }
+                }
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -1239,16 +1575,35 @@ fn run_with_notifier(
                 .filter(|p| !lock.packages.contains_key(p.as_str()))
                 .collect();
             if !pending.is_empty() {
+                let needs_catalog = pending.iter().any(|p| !p.contains('/'));
                 let had_cache = cached.exists();
-                let mut catalog = load(false, !dry_run)?;
-                if had_cache && pending.iter().any(|name| catalog.resolve(name).is_err()) {
-                    ui.step("Refreshing the catalog");
-                    catalog = load(true, !dry_run)?;
+                let mut catalog = if needs_catalog {
+                    Some(load(false, !dry_run)?)
+                } else {
+                    None
+                };
+                let mut loaded_taps = taps::load_all(data, config, fetcher, false, !dry_run)?;
+                if pending
+                    .iter()
+                    .any(|name| resolve_package(catalog.as_ref(), &loaded_taps, name).is_err())
+                {
+                    if needs_catalog && had_cache {
+                        ui.step("Refreshing the catalog");
+                        catalog = Some(load(true, !dry_run)?);
+                    }
+                    loaded_taps = taps::load_all(data, config, fetcher, true, !dry_run)?;
                 }
                 for name in &pending {
-                    let (attr, package) = resolve_with_hint(&catalog, name)?;
-                    insert_package(&mut lock, &mut changes, attr, package, false);
-                    applied.insert(attr.into());
+                    let resolved = resolve_package(catalog.as_ref(), &loaded_taps, name)?;
+                    insert_package(
+                        &mut lock,
+                        &mut changes,
+                        &resolved.key,
+                        &resolved.package,
+                        false,
+                        resolved.tap,
+                    );
+                    applied.insert(resolved.key);
                 }
             }
             applied.extend(candidates);
@@ -1279,7 +1634,7 @@ fn run_with_notifier(
             update_manifest.then_some(manifest_file.as_path()),
             publish_pin,
             fetcher,
-            key,
+            &cache,
             ui,
         )?;
         if let Some(applied) = record_applied {

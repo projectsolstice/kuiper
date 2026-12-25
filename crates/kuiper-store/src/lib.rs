@@ -3,6 +3,7 @@ pub mod fetch;
 pub mod gc;
 mod nar;
 mod narinfo;
+pub mod tap;
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -49,6 +50,8 @@ impl StoreLock {
 pub enum Error {
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    NotFound(String),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]

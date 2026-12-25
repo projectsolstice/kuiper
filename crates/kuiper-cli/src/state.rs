@@ -1,9 +1,10 @@
 use crate::{profile, ui::Ui};
 use anyhow::{Context, Result, bail};
 use kuiper_store::StoreLock;
-use kuiper_store::catalog::Package;
-use kuiper_store::fetch::{self, Fetcher};
+use kuiper_store::catalog::{DEFAULT_URL as DEFAULT_CATALOG_URL, Package};
+use kuiper_store::fetch::{self, BinaryCache, Fetcher};
 use kuiper_store::gc;
+use kuiper_store::tap::{self, TapPackage};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -12,13 +13,93 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 pub const MANIFEST_FILE: &str = "packages.toml";
+pub const CONFIG_FILE: &str = "config.toml";
 pub const PIN_FILE: &str = "pin.toml";
 const EPHEMERAL_ROOTS: &str = ".kuiper-ephemeral";
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub catalog_url: Option<String>,
+    #[serde(default)]
+    pub cache_url: Option<String>,
+    #[serde(default)]
+    pub cache_public_key: Option<String>,
+}
+
+pub fn read_config(config_dir: &Path) -> Result<Config> {
+    let path = config_dir.join(CONFIG_FILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Resolve the catalog URL and binary cache configuration from environment
+/// variables (`KUIPER_CATALOG_URL`, `KUIPER_CACHE_URL`,
+/// `KUIPER_CACHE_PUBLIC_KEY`), falling back to `$KUIPER_CONFIG_DIR/config.toml`
+/// and finally the provided defaults.
+pub fn resolve_sources(
+    config_dir: &Path,
+    default_cache: &BinaryCache,
+) -> Result<(String, BinaryCache)> {
+    let cfg = read_config(config_dir)?;
+    let env_non_empty = |var: &str| {
+        std::env::var(var)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let catalog_url = env_non_empty("KUIPER_CATALOG_URL")
+        .or_else(|| {
+            cfg.catalog_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| DEFAULT_CATALOG_URL.to_owned());
+
+    let mut cache = default_cache.clone();
+    if let Some(url) = env_non_empty("KUIPER_CACHE_URL").or_else(|| {
+        cfg.cache_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }) {
+        cache = cache.with_url(url).context("invalid binary cache URL")?;
+    }
+    if let Some(spec) = env_non_empty("KUIPER_CACHE_PUBLIC_KEY").or_else(|| {
+        cfg.cache_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }) {
+        cache = cache
+            .with_public_key_spec(&spec)
+            .context("invalid binary cache public key")?;
+    }
+    Ok((catalog_url, cache))
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct TapOrigin {
+    pub tap: String,
+    pub name: String,
+    pub spec: TapPackage,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Installed {
     pub package: Package,
     pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tap: Option<TapOrigin>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -318,6 +399,41 @@ pub fn switch(data: &Path, n: u64) -> Result<()> {
     Ok(())
 }
 
+/// Realise both nixpkgs closures and tap payloads into `store` while the
+/// caller holds `store_lock`, returning the full set of store paths in the closure.
+pub fn realise_locked(
+    fetcher: &impl Fetcher,
+    cache: &BinaryCache,
+    store: &Path,
+    packages: &BTreeMap<String, Installed>,
+    store_lock: &StoreLock,
+) -> Result<BTreeSet<String>> {
+    let nix_roots: Vec<String> = packages
+        .values()
+        .filter(|p| p.tap.is_none())
+        .flat_map(|p| p.package.outputs().cloned())
+        .collect();
+    let mut closure = if nix_roots.is_empty() {
+        BTreeSet::new()
+    } else {
+        fetch::install_locked(fetcher, cache, store, nix_roots, store_lock)?
+    };
+    for installed in packages.values() {
+        if let Some(origin) = &installed.tap {
+            let path = tap::install_locked(
+                fetcher,
+                store,
+                &origin.tap,
+                &origin.name,
+                &origin.spec,
+                store_lock,
+            )?;
+            closure.insert(path);
+        }
+    }
+    Ok(closure)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn publish(
     data: &Path,
@@ -326,7 +442,7 @@ pub fn publish(
     manifest: Option<&Path>,
     pin_spec: Option<Option<String>>,
     fetcher: &impl Fetcher,
-    key: &ed25519_dalek::VerifyingKey,
+    cache: &BinaryCache,
     ui: &mut Ui,
 ) -> Result<u64> {
     let store_lock = StoreLock::acquire(store)?;
@@ -338,9 +454,8 @@ pub fn publish(
     fs::create_dir_all(&base)?;
     let last = generations(data)?.last().copied().unwrap_or(0);
     let n = last.checked_add(1).context("generation number overflow")?;
-    let roots = packages.values().flat_map(|p| p.package.outputs().cloned());
     ui.err.fetched("Fetching the package closure", "");
-    let closure = fetch::install_locked(fetcher, key, &store, roots, &store_lock)?;
+    let closure = realise_locked(fetcher, cache, &store, &packages, &store_lock)?;
     let lock = Lock {
         packages,
         closure,
@@ -513,24 +628,67 @@ pub fn collect(data: &Path, store: &Path, keep: usize, dry_run: bool, ui: &mut U
     }
     let paths = gc::unreachable(&store, closures)?;
     let action = if dry_run { "Would remove" } else { "Removed" };
+    let mut reclaimed_bytes = 0u64;
+    let dead_gens = dead.len();
     for (_, n) in dead {
+        let gen_dir = data.join(format!("generations/{n}"));
+        reclaimed_bytes = reclaimed_bytes.saturating_add(gc::path_size(&gen_dir)?);
         if !dry_run {
-            fs::remove_dir_all(data.join(format!("generations/{n}")))?;
+            fs::remove_dir_all(&gen_dir)?;
         }
         ui.out.symbol(
             crate::ui::SYM_REMOVED,
             format_args!("{action} generation {n}"),
         );
     }
-    if !dry_run {
-        gc::remove(&store, &paths)?;
+    let store_bytes = if dry_run {
+        gc::measure(&store, &paths)?
+    } else {
+        gc::remove(&store, &paths)?
+    };
+    reclaimed_bytes = reclaimed_bytes.saturating_add(store_bytes);
+    if ui.out.verbose {
+        for path in &paths {
+            ui.out
+                .symbol(crate::ui::SYM_REMOVED, format_args!("{action} {path}"));
+        }
     }
-    for path in &paths {
-        ui.out
-            .symbol(crate::ui::SYM_REMOVED, format_args!("{action} {path}"));
-    }
-    if paths.is_empty() {
-        ui.done("No unreferenced store paths");
+    if dead_gens == 0 && paths.is_empty() {
+        ui.done("Nothing to collect");
+    } else {
+        let verb = if dry_run {
+            "Would reclaim"
+        } else {
+            "Reclaimed"
+        };
+        let mut parts = Vec::new();
+        if !paths.is_empty() {
+            parts.push(crate::ui::plural(paths.len(), "store path"));
+        }
+        if dead_gens > 0 {
+            parts.push(crate::ui::plural(dead_gens, "generation"));
+        }
+        ui.done(format_args!(
+            "{verb} {} ({})",
+            format_bytes(reclaimed_bytes),
+            parts.join(", ")
+        ));
     }
     Ok(())
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
 }

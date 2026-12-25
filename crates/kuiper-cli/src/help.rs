@@ -21,6 +21,7 @@ const PLACEMENT: &[(&str, &str)] = &[
     ("list", "Packages"),
     ("search", "Packages"),
     ("info", "Packages"),
+    ("tap", "Packages"),
     ("generations", "Maintenance"),
     ("diff", "Maintenance"),
     ("pin", "Maintenance"),

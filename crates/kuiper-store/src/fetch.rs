@@ -5,9 +5,67 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub use crate::narinfo::cache_key;
+pub use crate::narinfo::{cache_key, parse_public_key};
 
-const CACHE: &str = "https://cache.nixos.org";
+pub const DEFAULT_CACHE_URL: &str = "https://cache.nixos.org";
+
+/// Configuration for a signed Nix-compatible binary cache.
+#[derive(Clone, Debug)]
+pub struct BinaryCache {
+    pub url: String,
+    pub key_name: String,
+    pub public_key: VerifyingKey,
+}
+
+impl BinaryCache {
+    /// The default upstream `cache.nixos.org` binary cache.
+    pub fn nixos() -> Self {
+        Self {
+            url: DEFAULT_CACHE_URL.to_owned(),
+            key_name: crate::narinfo::DEFAULT_KEY_NAME.to_owned(),
+            public_key: cache_key(),
+        }
+    }
+
+    pub fn new(
+        url: impl Into<String>,
+        key_name: impl Into<String>,
+        public_key: VerifyingKey,
+    ) -> Result<Self> {
+        let url = normalize_cache_url(url)?;
+        let key_name = key_name.into();
+        if key_name.is_empty() {
+            return Err(Error::Invalid(
+                "binary cache key name cannot be empty".into(),
+            ));
+        }
+        Ok(Self {
+            url,
+            key_name,
+            public_key,
+        })
+    }
+
+    pub fn with_url(mut self, url: impl Into<String>) -> Result<Self> {
+        self.url = normalize_cache_url(url)?;
+        Ok(self)
+    }
+
+    pub fn with_public_key_spec(mut self, spec: &str) -> Result<Self> {
+        let (key_name, public_key) = parse_public_key(spec)?;
+        self.key_name = key_name;
+        self.public_key = public_key;
+        Ok(self)
+    }
+}
+
+fn normalize_cache_url(url: impl Into<String>) -> Result<String> {
+    let url = url.into().trim().trim_end_matches('/').to_owned();
+    if url.is_empty() {
+        return Err(Error::Invalid("binary cache URL cannot be empty".into()));
+    }
+    Ok(url)
+}
 
 pub trait Fetcher: Sync {
     fn get(&self, url: &str) -> Result<Box<dyn Read>>;
@@ -45,22 +103,23 @@ pub fn store_dir() -> PathBuf {
 /// acquiring the store lock automatically so concurrent unpacks cannot collide.
 pub fn install(
     fetcher: &impl Fetcher,
-    key: &VerifyingKey,
+    cache: &BinaryCache,
     store: &Path,
     roots: impl IntoIterator<Item = String>,
 ) -> Result<BTreeSet<String>> {
     let lock = StoreLock::acquire(store)?;
-    install_locked(fetcher, key, store, roots, &lock)
+    install_locked(fetcher, cache, store, roots, &lock)
 }
 
 /// Realise the roots while the caller already holds [`StoreLock`].
 pub fn install_locked(
     fetcher: &impl Fetcher,
-    key: &VerifyingKey,
+    cache: &BinaryCache,
     store: &Path,
     roots: impl IntoIterator<Item = String>,
     _lock: &StoreLock,
 ) -> Result<BTreeSet<String>> {
+    let base = cache.url.trim_end_matches('/');
     let mut wave = Vec::new();
     let mut seen = BTreeSet::new();
     for path in roots {
@@ -71,36 +130,57 @@ pub fn install_locked(
     }
     let managed = store.join(crate::gc::MANAGED);
     let mut archives = Vec::new();
+    let mut refreshed_metadata = Vec::new();
     while !wave.is_empty() {
         let infos = parallel(&wave, |name| {
-            let text = match fs::read_to_string(managed.join(name)) {
-                Ok(text) => text,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let url = format!("{CACHE}/{}.narinfo", &name[..32]);
-                    let mut text = String::new();
-                    fetcher
-                        .get(&url)?
-                        .take(1024 * 1024)
-                        .read_to_string(&mut text)?;
-                    text
-                }
+            let cached = match fs::read_to_string(managed.join(name)) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
             };
-            Ok((NarInfo::verified(&text, name, key)?, text))
+            if let Some(text) = cached
+                && let Ok(info) = NarInfo::verified(&text, name, &cache.key_name, &cache.public_key)
+            {
+                return Ok((info, text, false));
+            }
+            let url = format!("{base}/{}.narinfo", &name[..32]);
+            let mut text = String::new();
+            fetcher
+                .get(&url)?
+                .take(1024 * 1024)
+                .read_to_string(&mut text)?;
+            let info = NarInfo::verified(&text, name, &cache.key_name, &cache.public_key)?;
+            Ok((info, text, true))
         })?;
 
         wave.clear();
-        for (info, text) in infos {
+        for (info, text, fetched_fresh) in infos {
             for path in &info.references {
                 if seen.insert(path.clone()) {
                     wave.push(store_name(path)?.to_owned());
                 }
             }
             match store.join(store_name(&info.path)?).symlink_metadata() {
-                Ok(_) => {}
+                Ok(_) => {
+                    if fetched_fresh && managed.join(store_name(&info.path)?).is_file() {
+                        refreshed_metadata.push((info.path, text));
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => archives.push((info, text)),
                 Err(e) => return Err(e.into()),
             }
+        }
+    }
+
+    if !refreshed_metadata.is_empty() {
+        use std::io::Write;
+        fs::create_dir_all(&managed)?;
+        for (path, text) in refreshed_metadata {
+            let mut metadata = tempfile::NamedTempFile::new_in(&managed)?;
+            metadata.write_all(text.as_bytes())?;
+            metadata
+                .persist(managed.join(store_name(&path)?))
+                .map_err(|e| e.error)?;
         }
     }
 
@@ -108,7 +188,7 @@ pub fn install_locked(
         use std::io::Write;
         fs::create_dir_all(&managed)?;
         parallel(&archives, |(info, text)| {
-            let url = format!("{CACHE}/{}", info.url);
+            let url = format!("{base}/{}", info.url);
             let mut metadata = tempfile::NamedTempFile::new_in(&managed)?;
             metadata.write_all(text.as_bytes())?;
             nar::realise(store, info, fetcher.get(&url)?)?;
@@ -206,19 +286,22 @@ mod tests {
         let size = nar.len();
         let key = SigningKey::from_bytes(&[3; 32]);
         let verified = key.verifying_key();
+        let mirror = "https://mirror.example.org/nix";
+        let key_name = "mirror.example.org-1";
         let fp = format!("1;{path};{hash};{size};");
         let sig = STANDARD.encode(key.sign(fp.as_bytes()).to_bytes());
         let url = format!("nar/{name}.nar");
         let narinfo = format!(
-            "StorePath: {path}\nURL: {url}\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences:\nSig: cache.nixos.org-1:{sig}\n"
+            "StorePath: {path}\nURL: {url}\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences:\nSig: {key_name}:{sig}\n"
         );
         let cache = MemCache(BTreeMap::from([
-            (format!("{CACHE}/{url}"), nar),
+            (format!("{mirror}/{url}"), nar),
             (
-                format!("{CACHE}/{}.narinfo", &name[..32]),
+                format!("{mirror}/{}.narinfo", &name[..32]),
                 narinfo.into_bytes(),
             ),
         ]));
+        let binary_cache = BinaryCache::new(mirror, key_name, verified)?;
 
         let tmp = tempfile::tempdir()?;
         let store = tmp.path().join("store");
@@ -226,8 +309,9 @@ mod tests {
             let handles: Vec<_> = (0..6)
                 .map(|_| {
                     let cache = &cache;
+                    let binary_cache = &binary_cache;
                     let store = &store;
-                    scope.spawn(move || install(cache, &verified, store, [path.to_owned()]))
+                    scope.spawn(move || install(cache, binary_cache, store, [path.to_owned()]))
                 })
                 .collect();
             for handle in handles {

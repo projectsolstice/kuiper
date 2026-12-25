@@ -20,25 +20,31 @@ pub fn build(
         "shims",
         "include",
         "lib/pkgconfig",
+        "lib/cmake",
         "share",
         "share/applications",
+        "share/vulkan/explicit_layer.d",
+        "share/vulkan/implicit_layer.d",
     ] {
         fs::create_dir_all(generation.join(dir))?;
     }
     for (attr, package) in packages {
-        let runtime_lib = package
+        let runtime_libs: Vec<PathBuf> = package
             .package
             .paths
             .iter()
             .map(|p| Ok(store.join(store_name(p)?).join("lib")))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
-            .find(|p| p.is_dir());
+            .filter(|p| p.is_dir())
+            .collect();
+        let runtime_lib = runtime_libs.first().cloned();
+        let tap_blocked = package.tap.as_ref().is_some_and(|t| blocked(&t.name));
         for output in package.package.outputs() {
             let name = store_name(output)?;
             let output = store.join(name);
             expose_bins(generation, &output, package.force, ui)?;
-            if !blocked(attr) && !blocked(&name[33..]) {
+            if !blocked(attr) && !tap_blocked && !blocked(&name[33..]) {
                 merge(&output.join("include"), &generation.join("include"))?;
                 expose_libs(&output.join("lib"), &generation.join("lib"))?;
                 for dir in ["lib/pkgconfig", "share/pkgconfig"] {
@@ -67,12 +73,33 @@ pub fn build(
                         }
                     }
                 }
+                for dir in ["lib/cmake", "share/cmake"] {
+                    expose_cmake(
+                        &output.join(dir),
+                        &generation.join(dir),
+                        store,
+                        runtime_lib.as_deref(),
+                    )?;
+                }
+                for dir in [
+                    "share/vulkan/explicit_layer.d",
+                    "share/vulkan/implicit_layer.d",
+                ] {
+                    expose_vulkan_layers(
+                        &output.join(dir),
+                        &generation.join(dir),
+                        &output,
+                        &runtime_libs,
+                        store,
+                        ui,
+                    )?;
+                }
             }
             expose_desktop_entries(
                 &output.join("share/applications"),
                 &generation.join("share/applications"),
             )?;
-            merge(&output.join("share"), &generation.join("share"))?;
+            merge_share(&output.join("share"), &generation.join("share"))?;
         }
     }
     Ok(())
@@ -171,6 +198,250 @@ fn merge(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn merge_share(source: &Path, dest: &Path) -> Result<()> {
+    for entry in entries(source)? {
+        let name = entry.file_name();
+        if matches!(name.to_str(), Some("pkgconfig" | "cmake" | "vulkan")) {
+            continue;
+        }
+        let target = dest.join(&name);
+        let existing = target.symlink_metadata();
+        if entry.file_type()?.is_dir() {
+            match existing {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => fs::create_dir(&target)?,
+                Err(e) => return Err(e.into()),
+            }
+            merge(&entry.path(), &target)?;
+        } else {
+            match existing {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => symlink(entry.path(), target)?,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expose_cmake(
+    source: &Path,
+    dest: &Path,
+    store: &Path,
+    runtime_lib: Option<&Path>,
+) -> Result<()> {
+    if entries(source)?.is_empty() {
+        return Ok(());
+    }
+    let store_str = store
+        .to_str()
+        .context("CMake metadata needs a UTF-8 store path")?;
+    let runtime_lib_str = runtime_lib
+        .map(|p| p.to_str().context("CMake runtime lib needs a UTF-8 path"))
+        .transpose()?;
+    expose_cmake_tree(source, dest, store_str, runtime_lib_str)
+}
+
+fn expose_cmake_tree(
+    source: &Path,
+    dest: &Path,
+    store_str: &str,
+    runtime_lib: Option<&str>,
+) -> Result<()> {
+    match dest.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => fs::create_dir_all(dest)?,
+        Err(e) => return Err(e.into()),
+    }
+    for entry in entries(source)? {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(blocked_cmake_entry) {
+            continue;
+        }
+        let target = dest.join(&name);
+        if entry.file_type()?.is_dir() {
+            expose_cmake_tree(&entry.path(), &target, store_str, runtime_lib)?;
+        } else if target.symlink_metadata().is_err() {
+            expose_cmake_file(&entry.path(), &target, store_str, runtime_lib)?;
+        }
+    }
+    Ok(())
+}
+
+fn expose_cmake_file(
+    source: &Path,
+    dest: &Path,
+    store_str: &str,
+    runtime_lib: Option<&str>,
+) -> Result<()> {
+    if source.extension().is_some_and(|ext| ext == "cmake")
+        && fs::metadata(source).is_ok_and(|m| m.is_file())
+    {
+        let text = fs::read_to_string(source)?;
+        let mut rewritten = text.replace(&format!("{STORE_DIR}/"), &format!("{store_str}/"));
+        if let Some(lib_dir) = runtime_lib {
+            let targets = imported_cmake_targets(&rewritten);
+            if !targets.is_empty() {
+                if !rewritten.ends_with('\n') {
+                    rewritten.push('\n');
+                }
+                let escaped = lib_dir.replace('\\', "\\\\").replace('"', "\\\"");
+                for target in targets {
+                    rewritten.push_str(&format!(
+                        "if(TARGET {target})\n  set_property(TARGET {target} APPEND PROPERTY INTERFACE_LINK_OPTIONS \"-Wl,-rpath,{escaped}\")\nendif()\n"
+                    ));
+                }
+            }
+        }
+        fs::write(dest, rewritten)?;
+    } else {
+        symlink(source, dest)?;
+    }
+    Ok(())
+}
+
+fn imported_cmake_targets(text: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("add_library(")
+            .or_else(|| trimmed.strip_prefix("ADD_LIBRARY("))
+        else {
+            continue;
+        };
+        let body = rest.split(')').next().unwrap_or(rest);
+        let tokens: Vec<&str> = body.split_whitespace().collect();
+        if tokens.len() >= 2
+            && tokens.iter().any(|t| t.eq_ignore_ascii_case("IMPORTED"))
+            && !tokens
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("OBJECT") || t.eq_ignore_ascii_case("ALIAS"))
+        {
+            let name = tokens[0].trim_matches('"');
+            if !name.is_empty()
+                && !name.contains(['$', ';', '\n', '\r'])
+                && !targets.iter().any(|existing| existing == name)
+            {
+                targets.push(name.to_owned());
+            }
+        }
+    }
+    targets
+}
+
+fn expose_vulkan_layers(
+    source: &Path,
+    dest: &Path,
+    output: &Path,
+    runtime_libs: &[PathBuf],
+    store: &Path,
+    ui: &mut Ui,
+) -> Result<()> {
+    let entries = entries(source)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(dest)?;
+    let store_str = store
+        .to_str()
+        .context("Vulkan layer manifest needs a UTF-8 store path")?;
+    for entry in entries {
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext == "json")
+            || !fs::metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        let target = dest.join(entry.file_name());
+        if target.symlink_metadata().is_ok() {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        match rewrite_vulkan_layer_json(&text, source, output, runtime_libs, store_str)
+            .with_context(|| format!("rewriting {}", path.display()))?
+        {
+            Some(rewritten) => fs::write(target, rewritten)?,
+            None => {
+                ui.warn(format_args!(
+                    "Skipping Vulkan layer {} because its library_path could not be resolved.",
+                    entry.file_name().to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_vulkan_layer_json(
+    text: &str,
+    manifest_dir: &Path,
+    output: &Path,
+    runtime_libs: &[PathBuf],
+    store_str: &str,
+) -> Result<Option<String>> {
+    let mut value: serde_json::Value = serde_json::from_str(text)?;
+    let mut unresolved = false;
+    let mut rewrite_entry = |layer: &mut serde_json::Value| {
+        let Some(lib_val) = layer.get_mut("library_path") else {
+            return;
+        };
+        let Some(lib_str) = lib_val.as_str() else {
+            return;
+        };
+        let replaced = lib_str.replace(&format!("{STORE_DIR}/"), &format!("{store_str}/"));
+        let resolved = if Path::new(&replaced).is_absolute() {
+            Some(PathBuf::from(replaced))
+        } else if replaced.contains('/') {
+            Some(normalize_path(&manifest_dir.join(&replaced)))
+        } else {
+            std::iter::once(output.join("lib"))
+                .chain(runtime_libs.iter().cloned())
+                .map(|dir| dir.join(&replaced))
+                .find(|candidate| candidate.exists())
+        };
+        match resolved {
+            Some(path) => {
+                *lib_val = serde_json::Value::String(path.to_string_lossy().into_owned());
+            }
+            None => {
+                unresolved = true;
+            }
+        }
+    };
+    if let Some(layer) = value.get_mut("layer") {
+        rewrite_entry(layer);
+    }
+    if let Some(layers) = value
+        .get_mut("layers")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for layer in layers {
+            rewrite_entry(layer);
+        }
+    }
+    if unresolved {
+        return Ok(None);
+    }
+    Ok(Some(format!("{}\n", serde_json::to_string_pretty(&value)?)))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn expose_libs(source: &Path, dest: &Path) -> Result<()> {
     for entry in entries(source)? {
         if entry.file_type()?.is_dir() {
@@ -180,7 +451,7 @@ fn expose_libs(source: &Path, dest: &Path) -> Result<()> {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.contains(".so") || blocked_lib(name_str) {
+        if !(name_str.contains(".so") || name_str.ends_with(".a")) || blocked_lib(name_str) {
             continue;
         }
         let target = dest.join(&name);
@@ -195,21 +466,35 @@ fn blocked_lib(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
         "libc.so",
+        "libc.a",
         "libm.so",
+        "libm.a",
         "libdl.so",
+        "libdl.a",
         "libpthread.so",
+        "libpthread.a",
         "librt.so",
+        "librt.a",
         "libresolv.so",
+        "libresolv.a",
         "ld-linux",
         "libgl.so",
+        "libgl.a",
         "libegl.so",
+        "libegl.a",
         "libglx.so",
+        "libglx.a",
         "libgles",
         "libopengl.so",
+        "libopengl.a",
         "libgldispatch.so",
+        "libgldispatch.a",
         "libvulkan.so",
+        "libvulkan.a",
         "libgbm.so",
+        "libgbm.a",
         "libdrm.so",
+        "libdrm.a",
     ]
     .iter()
     .any(|prefix| lower.starts_with(prefix))
@@ -231,6 +516,24 @@ fn blocked_pc(name: &str) -> bool {
             name.to_ascii_lowercase().as_str(),
             "gl" | "egl" | "glx" | "glesv1_cm" | "glesv2" | "opengl" | "gbm" | "dri" | "vulkan"
         )
+}
+
+fn blocked_cmake(name: &str) -> bool {
+    blocked_pc(name) || matches!(name.to_ascii_lowercase().as_str(), "gles" | "vulkanloader")
+}
+
+fn blocked_cmake_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".cmake").unwrap_or(&lower);
+    let base = stem
+        .strip_suffix("configversion")
+        .or_else(|| stem.strip_suffix("-config-version"))
+        .or_else(|| stem.strip_suffix("config"))
+        .or_else(|| stem.strip_suffix("-config"))
+        .or_else(|| stem.strip_suffix("targets"))
+        .or_else(|| stem.strip_suffix("-targets"))
+        .unwrap_or(stem);
+    blocked_cmake(stem) || blocked_cmake(base)
 }
 
 fn rewrite_pc(text: &str, original: &Path, fallback: &Path, store: &Path) -> Result<String> {
@@ -385,6 +688,7 @@ mod tests {
                         dev: None,
                     },
                     force: false,
+                    tap: None,
                 },
             ),
             (
@@ -399,6 +703,7 @@ mod tests {
                         dev: None,
                     },
                     force: false,
+                    tap: None,
                 },
             ),
         ]);
@@ -414,6 +719,150 @@ mod tests {
         assert_eq!(
             fs::read_to_string(generation.join("share/applications/b.desktop"))?,
             "[Desktop Entry]\nName=B\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exposes_cmake_and_vulkan_layers_while_blocking_host_abi_and_icds() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        let pkg_sdl = store.join("00000000000000000000000000000000-sdl3-3.2.0");
+        let pkg_vvl = store.join("11111111111111111111111111111111-vulkan-validation-layers-1.4");
+        let pkg_mesa = store.join("22222222222222222222222222222222-mesa-25.0");
+
+        fs::create_dir_all(pkg_sdl.join("lib/cmake/SDL3"))?;
+        fs::create_dir_all(pkg_sdl.join("lib/cmake/OpenGL"))?;
+        fs::create_dir_all(pkg_sdl.join("share/cmake/VulkanHeaders"))?;
+        fs::write(pkg_sdl.join("lib/libSDL3.a"), "static-sdl3")?;
+        fs::write(pkg_sdl.join("lib/libc.a"), "host-abi-libc")?;
+        fs::write(pkg_sdl.join("lib/libGLX.a"), "host-abi-glx")?;
+        fs::write(
+            pkg_sdl.join("lib/cmake/SDL3/SDL3Config.cmake"),
+            "set(SDL3_PREFIX \"/nix/store/00000000000000000000000000000000-sdl3-3.2.0\")\nadd_library(SDL3::SDL3 SHARED IMPORTED)\n",
+        )?;
+        fs::write(
+            pkg_sdl.join("lib/cmake/SDL3/OpenGLConfig.cmake"),
+            "# nested blocked\n",
+        )?;
+        fs::write(
+            pkg_sdl.join("lib/cmake/OpenGL/OpenGLConfig.cmake"),
+            "# blocked\n",
+        )?;
+        fs::write(
+            pkg_sdl.join("share/cmake/VulkanHeaders/VulkanHeadersConfig.cmake"),
+            "# allowed\n",
+        )?;
+
+        fs::create_dir_all(pkg_vvl.join("lib"))?;
+        fs::create_dir_all(pkg_vvl.join("share/vulkan/explicit_layer.d"))?;
+        fs::create_dir_all(pkg_vvl.join("share/vulkan/icd.d"))?;
+        fs::write(pkg_vvl.join("lib/libVkLayer_khronos_validation.so"), "so")?;
+        fs::write(
+            pkg_vvl.join("share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"),
+            r#"{"file_format_version":"1.2.0","layer":{"name":"VK_LAYER_KHRONOS_validation","library_path":"../../../lib/libVkLayer_khronos_validation.so"}}"#,
+        )?;
+        fs::write(
+            pkg_vvl.join("share/vulkan/explicit_layer.d/VkLayer_broken.json"),
+            r#"{"file_format_version":"1.2.0","layer":{"name":"VK_LAYER_broken","library_path":"libMissingLayer.so"}}"#,
+        )?;
+        fs::write(
+            pkg_vvl.join("share/vulkan/icd.d/sneaky_icd.json"),
+            r#"{"ICD":{"library_path":"libvulkan_radeon.so"}}"#,
+        )?;
+
+        fs::create_dir_all(pkg_mesa.join("share/cmake/Mesa"))?;
+        fs::create_dir_all(pkg_mesa.join("share/vulkan/explicit_layer.d"))?;
+        fs::write(
+            pkg_mesa.join("share/cmake/Mesa/MesaConfig.cmake"),
+            "# mesa\n",
+        )?;
+        fs::write(
+            pkg_mesa.join("share/vulkan/explicit_layer.d/mesa_layer.json"),
+            r#"{"layer":{"library_path":"libVkLayer_MESA.so"}}"#,
+        )?;
+
+        let generation = tmp.path().join("gen");
+        let mk = |p: &str| Installed {
+            package: kuiper_store::catalog::Package {
+                version: "1".into(),
+                description: String::new(),
+                main_program: None,
+                bin: vec![],
+                paths: vec![p.into()],
+                dev: None,
+            },
+            force: false,
+            tap: None,
+        };
+        let packages = BTreeMap::from([
+            (
+                "sdl3".into(),
+                mk("/nix/store/00000000000000000000000000000000-sdl3-3.2.0"),
+            ),
+            (
+                "vulkan-validation-layers".into(),
+                mk("/nix/store/11111111111111111111111111111111-vulkan-validation-layers-1.4"),
+            ),
+            (
+                "mesa".into(),
+                mk("/nix/store/22222222222222222222222222222222-mesa-25.0"),
+            ),
+        ]);
+        let mut ui = Ui::plain(
+            crate::ui::SharedBuf::default(),
+            crate::ui::SharedBuf::default(),
+        );
+        build(&generation, &store, &packages, &mut ui)?;
+
+        let sdl_cmake = fs::read_to_string(generation.join("lib/cmake/SDL3/SDL3Config.cmake"))?;
+        assert!(sdl_cmake.contains(&format!(
+            "{}/00000000000000000000000000000000-sdl3-3.2.0",
+            store.display()
+        )));
+        assert!(sdl_cmake.contains(&format!(
+            "-Wl,-rpath,{}/00000000000000000000000000000000-sdl3-3.2.0/lib",
+            store.display()
+        )));
+        assert!(
+            generation
+                .join("share/cmake/VulkanHeaders/VulkanHeadersConfig.cmake")
+                .is_file()
+        );
+        assert!(!generation.join("lib/cmake/OpenGL").exists());
+        assert!(
+            !generation
+                .join("lib/cmake/SDL3/OpenGLConfig.cmake")
+                .exists()
+        );
+        assert!(!generation.join("share/cmake/Mesa").exists());
+
+        assert!(generation.join("lib/libSDL3.a").exists());
+        assert!(!generation.join("lib/libc.a").exists());
+        assert!(!generation.join("lib/libGLX.a").exists());
+        assert!(
+            !generation
+                .join("share/vulkan/explicit_layer.d/VkLayer_broken.json")
+                .exists()
+        );
+
+        let layer_json: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+            generation.join("share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"),
+        )?)?;
+        assert_eq!(
+            layer_json["layer"]["library_path"].as_str(),
+            Some(
+                pkg_vvl
+                    .join("lib/libVkLayer_khronos_validation.so")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert!(!generation.join("share/vulkan/icd.d").exists());
+        assert!(
+            !generation
+                .join("share/vulkan/explicit_layer.d/mesa_layer.json")
+                .exists()
         );
         Ok(())
     }

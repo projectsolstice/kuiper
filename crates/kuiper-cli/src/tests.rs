@@ -92,8 +92,10 @@ fn mock_hash(nar: &[u8]) -> String {
 }
 
 impl Cache {
-    fn insert(
+    fn insert_at(
         &mut self,
+        base_url: &str,
+        key_name: &str,
         key: &SigningKey,
         path: &str,
         references: &[&str],
@@ -113,16 +115,42 @@ impl Cache {
         let signature = STANDARD.encode(key.sign(fingerprint.as_bytes()).to_bytes());
         let url = format!("nar/{name}.nar");
         let narinfo = format!(
-            "StorePath: {path}\nURL: {url}\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {}\nSig: cache.nixos.org-1:{signature}\n",
+            "StorePath: {path}\nURL: {url}\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {}\nSig: {key_name}:{signature}\n",
             filenames.join(" ")
         );
-        self.0.insert(format!("https://cache.nixos.org/{url}"), nar);
+        let base = base_url.trim_end_matches('/');
+        self.0.insert(format!("{base}/{url}"), nar);
         self.0.insert(
-            format!("https://cache.nixos.org/{}.narinfo", &name[..32]),
+            format!("{base}/{}.narinfo", &name[..32]),
             narinfo.into_bytes(),
         );
         Ok(())
     }
+
+    fn insert(
+        &mut self,
+        key: &SigningKey,
+        path: &str,
+        references: &[&str],
+        node: Node<'_>,
+    ) -> Result<()> {
+        self.insert_at(
+            kuiper_store::fetch::DEFAULT_CACHE_URL,
+            "cache.nixos.org-1",
+            key,
+            path,
+            references,
+            node,
+        )
+    }
+}
+
+fn test_cache(key: &SigningKey) -> Result<BinaryCache> {
+    Ok(BinaryCache::new(
+        kuiper_store::fetch::DEFAULT_CACHE_URL,
+        "cache.nixos.org-1",
+        key.verifying_key(),
+    )?)
 }
 
 fn exec(
@@ -131,11 +159,11 @@ fn exec(
     config: &Path,
     store: &Path,
     fetcher: &impl Fetcher,
-    key: &ed25519_dalek::VerifyingKey,
+    cache: &BinaryCache,
     ui: &mut Ui,
 ) -> Result<()> {
     assert_eq!(
-        run(command, data, config, store, fetcher, key, ui)?,
+        run(command, data, config, store, fetcher, cache, ui)?,
         ExitCode::SUCCESS
     );
     Ok(())
@@ -155,7 +183,7 @@ fn install_remove_rollback_and_collect() -> Result<()> {
     fs::create_dir(&other)?;
     fs::create_dir(store.join(store_name(FOREIGN)?))?;
     let key = SigningKey::from_bytes(&[7; 32]);
-    let verified = key.verifying_key();
+    let verified = test_cache(&key)?;
     let mut cache = Cache::default();
     cache.insert(
         &key,
@@ -424,6 +452,7 @@ fn forced_binary_is_a_hard_link_with_a_store_record() -> Result<()> {
                 dev: None,
             },
             force: true,
+            tap: None,
         },
     )]);
     let mut ui = Ui::plain(ui::SharedBuf::default(), ui::SharedBuf::default());
@@ -456,7 +485,7 @@ fn preinstall_respects_user_removals_reapply_and_failed_fetch_retry() -> Result<
     fs::create_dir(&lists)?;
 
     let key = SigningKey::from_bytes(&[9; 32]);
-    let verified = key.verifying_key();
+    let verified = test_cache(&key)?;
     let mut cache = Cache::default();
     for path in [PKG_A, PKG_B, PKG_C] {
         cache.insert(
@@ -644,7 +673,7 @@ fn sync_diff_pin_and_ephemeral_run() -> Result<()> {
     fs::create_dir(&config)?;
 
     let key = SigningKey::from_bytes(&[11; 32]);
-    let verified = key.verifying_key();
+    let verified = test_cache(&key)?;
     let mut cache = Cache::default();
     cache.insert(
         &key,
@@ -900,6 +929,7 @@ fn sync_diff_pin_and_ephemeral_run() -> Result<()> {
         Installed {
             package: pkg(PKG_A2, "2.0"),
             force: false,
+            tap: None,
         },
     );
     state::publish(
@@ -948,7 +978,7 @@ fn review_regressions_manifest_gc_roots_diff_and_ephemeral() -> Result<()> {
     fs::create_dir(&config)?;
 
     let key = SigningKey::from_bytes(&[13; 32]);
-    let verified = key.verifying_key();
+    let verified = test_cache(&key)?;
     let mut cache = Cache::default();
     cache.insert(
         &key,
@@ -1112,8 +1142,13 @@ fn review_regressions_manifest_gc_roots_diff_and_ephemeral() -> Result<()> {
     let closure = {
         let store_lock = kuiper_store::StoreLock::acquire(&store)?;
         let canonical = store.canonicalize()?;
-        let closure =
-            fetch::install_locked(&cache, &verified, &canonical, [PKG_B.into()], &store_lock)?;
+        let closure = kuiper_store::fetch::install_locked(
+            &cache,
+            &verified,
+            &canonical,
+            [PKG_B.into()],
+            &store_lock,
+        )?;
         let root = state::EphemeralRoot::register(&canonical, &closure, &store_lock)?;
         drop(store_lock);
         exec(
@@ -1187,5 +1222,337 @@ fn review_regressions_manifest_gc_roots_diff_and_ephemeral() -> Result<()> {
         &mut ui,
     )?;
     assert_eq!(status, ExitCode::SUCCESS);
+    Ok(())
+}
+
+#[test]
+fn config_toml_overrides_catalog_and_binary_cache_mirror() -> Result<()> {
+    use Node::{Directory as Dir, File as Text};
+    const MIRROR_PKG: &str = "/nix/store/55555555555555555555555555555555-mirrored-1.0";
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let data = tmp.path().join("state");
+    let config = tmp.path().join("config");
+    fs::create_dir_all(&store)?;
+    fs::create_dir_all(&data)?;
+    fs::create_dir_all(&config)?;
+
+    let mirror_url = "https://mirror.mercury.local/nix";
+    let catalog_url = "https://mirror.mercury.local/catalog.json.zst";
+    let mirror_key = SigningKey::from_bytes(&[21; 32]);
+    let mirror_pub_b64 = STANDARD.encode(mirror_key.verifying_key().to_bytes());
+
+    fs::write(
+        config.join("config.toml"),
+        format!(
+            "catalog_url = \"{catalog_url}\"\ncache_url = \"{mirror_url}\"\ncache_public_key = \"mirror-1:{mirror_pub_b64}\"\n"
+        ),
+    )?;
+
+    let mut cache = Cache::default();
+    cache.insert_at(
+        mirror_url,
+        "mirror-1",
+        &mirror_key,
+        MIRROR_PKG,
+        &[],
+        Dir(&[("include", Dir(&[("mirror.h", Text("/* ok */"))]))]),
+    )?;
+    let cat = Catalog(BTreeMap::from([(
+        "mirrored".into(),
+        Package {
+            version: "1.0".into(),
+            description: "From custom mirror".into(),
+            main_program: None,
+            bin: vec![],
+            paths: vec![MIRROR_PKG.into()],
+            dev: None,
+        },
+    )]));
+    let cat_tmp = tmp.path().join("cat.zst");
+    cat.save(&cat_tmp)?;
+    cache.0.insert(catalog_url.into(), fs::read(&cat_tmp)?);
+
+    let out = ui::SharedBuf::default();
+    let err = ui::SharedBuf::default();
+    let mut ui = Ui::plain(out, err);
+    exec(
+        Command::Add {
+            package: vec!["mirrored".into()],
+            dry_run: false,
+            force: false,
+            pin: false,
+            note: None,
+        },
+        &data,
+        &config,
+        &store,
+        &cache,
+        &BinaryCache::nixos(),
+        &mut ui,
+    )?;
+    assert_eq!(
+        fs::read_to_string(data.join("current/include/mirror.h"))?,
+        "/* ok */"
+    );
+    Ok(())
+}
+
+#[test]
+fn tap_lifecycle_add_upgrade_rollback_remove_and_gc() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let data = tmp.path().join("state");
+    let config = tmp.path().join("config");
+    fs::create_dir_all(&store)?;
+    fs::create_dir_all(&data)?;
+    fs::create_dir_all(&config)?;
+
+    // Empty nixpkgs catalog cached so tap tests don't need upstream catalog fetch.
+    let empty_cat = Catalog(BTreeMap::new());
+    empty_cat.save(&data.join("catalog.json.zst"))?;
+
+    let v1_payload = b"#!/bin/sh\necho antigravity-v1\n".to_vec();
+    let v2_payload = b"#!/bin/sh\necho antigravity-v2-upgraded\n".to_vec();
+    let hex_sha = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let v1_sha = hex_sha(&v1_payload);
+    let v2_sha = hex_sha(&v2_payload);
+
+    let tap_url = "https://raw.githubusercontent.com/sid/kuiper-tap-personal/main/tap.toml";
+    let tap_v1 = format!(
+        r#"
+description = "Personal Mercury tap"
+
+[packages.antigravity]
+version = "1.0.0"
+description = "Antigravity Desktop"
+url = "https://releases.example.com/Antigravity-1.0.0.AppImage"
+sha256 = "{v1_sha}"
+[packages.antigravity.desktop]
+name = "Antigravity"
+categories = ["Development"]
+"#
+    );
+    let tap_v2 = format!(
+        r#"
+description = "Personal Mercury tap"
+
+[packages.antigravity]
+version = "2.0.0"
+description = "Antigravity Desktop"
+url = "https://releases.example.com/Antigravity-2.0.0.AppImage"
+sha256 = "{v2_sha}"
+[packages.antigravity.desktop]
+name = "Antigravity"
+categories = ["Development"]
+"#
+    );
+
+    let mut fetcher = Cache::default();
+    fetcher.0.insert(tap_url.into(), tap_v1.into_bytes());
+    fetcher.0.insert(
+        "https://releases.example.com/Antigravity-1.0.0.AppImage".into(),
+        v1_payload,
+    );
+    fetcher.0.insert(
+        "https://releases.example.com/Antigravity-2.0.0.AppImage".into(),
+        v2_payload,
+    );
+
+    let out = ui::SharedBuf::default();
+    let err = ui::SharedBuf::default();
+    let mut ui = Ui::plain(out.clone(), err);
+
+    // 1. Add tap and verify duplicate tap names are rejected without overwriting.
+    exec(
+        Command::Tap {
+            action: TapCommand::Add {
+                spec: "sid/kuiper-tap-personal".into(),
+                name: None,
+            },
+        },
+        &data,
+        &config,
+        &store,
+        &fetcher,
+        &BinaryCache::nixos(),
+        &mut ui,
+    )?;
+    assert!(out.text().contains("Added tap personal (1 package)"));
+    assert!(
+        run(
+            Command::Tap {
+                action: TapCommand::Add {
+                    spec: "other/kuiper-tap-personal".into(),
+                    name: None,
+                },
+            },
+            &data,
+            &config,
+            &store,
+            &fetcher,
+            &BinaryCache::nixos(),
+            &mut ui,
+        )
+        .is_err()
+    );
+
+    exec(
+        Command::Tap {
+            action: TapCommand::List { json: false },
+        },
+        &data,
+        &config,
+        &store,
+        &fetcher,
+        &BinaryCache::nixos(),
+        &mut ui,
+    )?;
+    assert!(out.text().contains("personal"));
+
+    // 1b. Explicit `<tap>/<pkg>` works without any nixpkgs catalog cached or reachable.
+    fs::remove_file(data.join("catalog.json.zst"))?;
+    exec(
+        Command::Info {
+            package: "personal/antigravity".into(),
+            json: false,
+        },
+        &data,
+        &config,
+        &store,
+        &fetcher,
+        &BinaryCache::nixos(),
+        &mut ui,
+    )?;
+    empty_cat.save(&data.join("catalog.json.zst"))?;
+
+    // 2. Search and add tap package (unqualified).
+    exec(
+        Command::Search {
+            query: "antigravity".into(),
+            json: false,
+        },
+        &data,
+        &config,
+        &store,
+        &fetcher,
+        &BinaryCache::nixos(),
+        &mut ui,
+    )?;
+    assert!(out.text().contains("personal/antigravity"));
+
+    // Ensure KUIPER_SHIM points to a dummy executable for profile::build.
+    let fake_shim = tmp.path().join("fake-shim");
+    fs::write(&fake_shim, b"#!/bin/sh\n")?;
+    let key = SigningKey::from_bytes(&[31; 32]);
+    let verified = test_cache(&key)?;
+
+    // Build without relying on KUIPER_SHIM env race by using a package with no bin conflict:
+    // Actually profile::build uses current_exe().with_file_name("kuiper-shim") or KUIPER_SHIM.
+    // Let's verify tap package installation via publish using our test binary's shim path if present,
+    // or check if kuiper-shim is already built next to test binary.
+    // In `cargo test`, `forced_binary_is_a_hard_link_with_a_store_record` tests shim; let's check!
+    let shim_bin = std::env::current_exe()?.with_file_name("kuiper-shim");
+    if !shim_bin.exists() {
+        let _ = fs::copy(&fake_shim, &shim_bin);
+    }
+
+    exec(
+        Command::Add {
+            package: vec!["antigravity".into()],
+            dry_run: false,
+            force: false,
+            pin: false,
+            note: None,
+        },
+        &data,
+        &config,
+        &store,
+        &fetcher,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(1));
+    assert!(data.join("current/bin/antigravity").exists());
+    assert!(
+        fs::read_to_string(data.join("current/share/applications/antigravity.desktop"))?
+            .contains("Name=Antigravity")
+    );
+    assert!(fs::read_to_string(config.join("packages.toml"))?.contains("personal/antigravity"));
+
+    // 3. Upgrade tap package to 2.0.0.
+    let cat_tmp = tmp.path().join("cat2.zst");
+    empty_cat.save(&cat_tmp)?;
+    fetcher.0.insert(
+        kuiper_store::catalog::DEFAULT_URL.into(),
+        fs::read(&cat_tmp)?,
+    );
+    fetcher.0.insert(tap_url.into(), tap_v2.into_bytes());
+    exec(
+        Command::Upgrade {
+            dry_run: false,
+            pin: false,
+            note: None,
+        },
+        &data,
+        &config,
+        &store,
+        &fetcher,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(2));
+    assert!(out.text().contains("1.0.0 → 2.0.0"));
+
+    // 4. Rollback to 1.0.0, then remove and GC with reclaimed space reporting.
+    exec(
+        Command::Rollback {
+            generation: Some(1),
+        },
+        &data,
+        &config,
+        &store,
+        &fetcher,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(1));
+
+    exec(
+        Command::Remove {
+            package: vec!["antigravity".into()],
+            dry_run: false,
+            pin: false,
+            note: None,
+        },
+        &data,
+        &config,
+        &store,
+        &fetcher,
+        &verified,
+        &mut ui,
+    )?;
+    assert_eq!(state::current(&data)?, Some(3));
+
+    exec(
+        Command::Gc {
+            keep: 1,
+            dry_run: false,
+        },
+        &data,
+        &config,
+        &store,
+        &fetcher,
+        &verified,
+        &mut ui,
+    )?;
+    assert!(out.text().contains("Reclaimed "));
+    assert!(out.text().contains("store path"));
+    assert!(out.text().contains("generation"));
     Ok(())
 }
