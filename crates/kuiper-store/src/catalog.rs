@@ -101,7 +101,7 @@ impl Catalog {
                 )));
             }
         }
-        Err(Error::Invalid(format!("no package matches {name:?}")))
+        Err(Error::NotFound(format!("no package matches {name:?}")))
     }
 
     pub fn search<'a>(&'a self, query: &str) -> impl Iterator<Item = (&'a String, &'a Package)> {

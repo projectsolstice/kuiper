@@ -163,7 +163,7 @@ fn unpack_node(r: &mut impl Read, dest: &Path, depth: u16) -> Result<bool> {
     Ok(is_dir)
 }
 
-fn seal(path: &Path) -> Result<()> {
+pub(crate) fn seal(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
         for e in fs::read_dir(path)? {

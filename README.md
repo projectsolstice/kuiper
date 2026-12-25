@@ -13,39 +13,44 @@ cargo build
 Keep `kuiper` (with its `kpx` symlink) and `kuiper-shim` together and source `shell/kuiper.sh` from your shell
 startup file. The store at `/nix/store` must be writable by your user.
 Profile state defaults to `$XDG_DATA_HOME/kuiper` or `~/.local/share/kuiper` and
-can be overridden with `KUIPER_DATA_DIR`. The package manifest defaults to
-`$XDG_CONFIG_HOME/kuiper/packages.toml` or `~/.config/kuiper/packages.toml`
-(override with `KUIPER_CONFIG_DIR`). Set `KUIPER_CATALOG_URL` to use a
-different catalog.
+can be overridden with `KUIPER_DATA_DIR`. Configuration and manifests default to
+`$XDG_CONFIG_HOME/kuiper/` (`packages.toml`, `taps.toml`, `config.toml`; override
+with `KUIPER_CONFIG_DIR`). Mirror URLs and signing keys can be configured in
+`config.toml` or via `KUIPER_CATALOG_URL`, `KUIPER_CACHE_URL`, and
+`KUIPER_CACHE_PUBLIC_KEY`.
 
 `--store` and `KUIPER_STORE` let you fetch and inspect profiles in test
 directories. Running cached binaries through `kuiper-shim` requires the
 canonical `/nix/store` paths embedded in those binaries.
 
-`shell/kuiper.sh` exports `PKG_CONFIG_PATH`, `CPATH`, and link-time `LD_RUN_PATH`
-(never `LD_LIBRARY_PATH`), so `cargo build`, `cc`, `cmake`, and `meson` find
-headers, `.pc` files, and runtime rpaths automatically without affecting
-Mercury's host desktop binaries.
+`shell/kuiper.sh` exports `PKG_CONFIG_PATH`, `CPATH`, `LD_RUN_PATH`,
+`CMAKE_PREFIX_PATH`, and `VK_ADD_LAYER_PATH` (never `LD_LIBRARY_PATH`), so
+`cargo build`, `cc`, `cmake`, `meson`, and Vulkan validation layers work
+automatically without affecting Mercury's host desktop binaries.
 
 ## Commands
 
 ```
-kuiper add <pkg>…        install packages (aliases: i, install)
+kuiper add <pkg>…        install packages from nixpkgs or taps (aliases: i, install)
 kuiper remove <pkg>…     remove packages (aliases: rm, uninstall)
-kuiper upgrade           refresh nixpkgs-unstable catalog & upgrade (aliases: up, update)
+kuiper upgrade           refresh catalog & taps and upgrade (aliases: up, update)
 kuiper sync              reconcile the active profile with packages.toml
 kuiper preinstall        install packages declared in preinstall.d/*.toml lists
 kuiper run <pkg>… -- cmd run a command with temporary packages
 kuiper shell <pkg>…      open a shell with temporary packages
+kuiper tap add <spec>    add a TOML tap (<owner/repo>[@ref] or tap.toml URL)
+kuiper tap list          list configured taps (alias: ls)
+kuiper tap update [name] refresh tap manifests (alias: refresh)
+kuiper tap remove <name> remove a configured tap (alias: rm)
 kuiper rollback [N]      switch back to an earlier generation
 kuiper diff [A] [B]      show package changes between two generations
 kuiper pin [N]           pin a generation so gc does not prune it
 kuiper unpin [N]         unpin a pinned generation
-kuiper search <query>    search nixpkgs-unstable (aliases: s, find)
+kuiper search <query>    search nixpkgs-unstable and taps (aliases: s, find)
 kuiper list              list installed packages (alias: ls)
 kuiper info <pkg>        show package details
 kuiper generations       list profile generations (aliases: history, gen)
-kuiper gc                keep the latest three generations, the active one, and pinned ones
+kuiper gc                prune old generations and unreferenced store paths
 ```
 
 All commands can also be invoked with `kpx` (e.g., `kpx add ripgrep`).

@@ -19,8 +19,16 @@ case ":${LD_RUN_PATH:-}:" in
 *":$KUIPER_CURRENT/lib:"*) ;;
 *) LD_RUN_PATH="${LD_RUN_PATH:+$LD_RUN_PATH:}$KUIPER_CURRENT/lib" ;;
 esac
+case ":${CMAKE_PREFIX_PATH:-}:" in
+*":$KUIPER_CURRENT:"*) ;;
+*) CMAKE_PREFIX_PATH="$KUIPER_CURRENT${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}" ;;
+esac
+case ":${VK_ADD_LAYER_PATH:-}:" in
+*":$KUIPER_CURRENT/share/vulkan/explicit_layer.d:"*) ;;
+*) VK_ADD_LAYER_PATH="$KUIPER_CURRENT/share/vulkan/explicit_layer.d${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}" ;;
+esac
 case ":${XDG_DATA_DIRS:-}:" in
 *":$KUIPER_CURRENT/share:"*) ;;
 *) XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:$KUIPER_CURRENT/share" ;;
 esac
-export KUIPER_CURRENT PATH PKG_CONFIG_PATH CPATH LD_RUN_PATH XDG_DATA_DIRS
+export KUIPER_CURRENT PATH PKG_CONFIG_PATH CPATH LD_RUN_PATH CMAKE_PREFIX_PATH VK_ADD_LAYER_PATH XDG_DATA_DIRS
